@@ -4,28 +4,42 @@ import Center from "../models/centerModel.js";
 const DAMIETTA_CENTER = { lat: 31.4165, lng: 31.8133 }; // Damietta city center
 
 function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ✅ Safe fetch (Node 18+ has fetch. If not, it will throw)
+function isFiniteNumber(n) {
+  return typeof n === "number" && Number.isFinite(n) && !Number.isNaN(n);
+}
+
+function normalizeSource(v) {
+  const s = String(v || "manual").trim().toLowerCase();
+  return s === "google" ? "google" : "manual";
+}
+
+// ✅ Safe fetch helper
 async function googleGET(url) {
   if (typeof globalThis.fetch !== "function") {
     throw new Error(
       "fetch is not available. Please use Node 18+ or install node-fetch."
     );
   }
+
   const res = await fetch(url);
-  const data = await res.json();
+
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (_) {
+    throw new Error(`Google response is not valid JSON. HTTP ${res.status}`);
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      `Google request failed. HTTP ${res.status}. Body: ${JSON.stringify(data)}`
+    );
+  }
+
   return data;
-}
-
-function isFiniteNumber(n) {
-  return Number.isFinite(n) && !Number.isNaN(n);
-}
-
-function normalizeSource(v) {
-  const s = String(v || "manual").trim().toLowerCase();
-  return s === "google" ? "google" : "manual";
 }
 
 // =========================
@@ -47,7 +61,7 @@ export const getNearbyCenters = async (req, res) => {
     const maxDistanceRaw = Number(req.query.maxDistance || 50000);
     const maxDistance = Math.min(Math.max(maxDistanceRaw, 1000), 200000);
 
-    // ✅ Optional filters (helpful to "show Damietta centers")
+    // ✅ Optional filters
     const governorate = String(req.query.governorate || "").trim();
     const city = String(req.query.city || "").trim();
 
@@ -109,7 +123,10 @@ export const getNearbyCenters = async (req, res) => {
     return res.json(centers);
   } catch (e) {
     console.error("nearby centers error:", e);
-    return res.status(500).json({ message: "server error", error: e.message });
+    return res.status(500).json({
+      message: "server error",
+      error: e.message,
+    });
   }
 };
 
@@ -140,15 +157,18 @@ export const importCentersManual = async (req, res) => {
         errors.push({ index: i, reason: "Missing name" });
         continue;
       }
+
       if (!isFiniteNumber(lat) || !isFiniteNumber(lng)) {
         errors.push({ index: i, reason: "Missing/invalid lat/lng" });
         continue;
       }
 
       const placeId =
-        c.placeId && String(c.placeId).trim() ? String(c.placeId).trim() : null;
+        c.placeId && String(c.placeId).trim()
+          ? String(c.placeId).trim()
+          : null;
 
-      const doc = {
+      docs.push({
         placeId,
         name,
         address: String(c.address || "").trim(),
@@ -162,9 +182,7 @@ export const importCentersManual = async (req, res) => {
         city: String(c.city || "").trim(),
         lastSyncedAt: new Date(),
         location: { type: "Point", coordinates: [lng, lat] }, // ✅ [lng, lat]
-      };
-
-      docs.push(doc);
+      });
     }
 
     if (docs.length === 0) {
@@ -174,20 +192,15 @@ export const importCentersManual = async (req, res) => {
       });
     }
 
-    // ✅ Bulk upsert:
-    // - If placeId exists -> upsert by placeId
-    // - Else -> upsert by (name + coordinates) to avoid duplicates
-    // Note: upsert without placeId is "best-effort" and may still duplicate
-    // if name/coords change slightly.
-    const ops = docs.map((d) => {
-      const filter = d.placeId
-        ? { placeId: d.placeId }
-        : { name: d.name, "location.coordinates": d.location.coordinates };
+    const ops = docs.map((doc) => {
+      const filter = doc.placeId
+        ? { placeId: doc.placeId }
+        : { name: doc.name, "location.coordinates": doc.location.coordinates };
 
       return {
         updateOne: {
           filter,
-          update: { $set: d },
+          update: { $set: doc },
           upsert: true,
         },
       };
@@ -197,7 +210,6 @@ export const importCentersManual = async (req, res) => {
     try {
       result = await Center.bulkWrite(ops, { ordered: false });
     } catch (e) {
-      // if there is any unexpected duplicate index issue, return 409 not 500
       const isDupKey = e?.code === 11000;
       return res.status(isDupKey ? 409 : 500).json({
         message: isDupKey ? "Duplicate key error" : "server error",
@@ -205,7 +217,7 @@ export const importCentersManual = async (req, res) => {
       });
     }
 
-    const inserted = result?.upsertedCount || 0; // upserts create new docs
+    const inserted = result?.upsertedCount || 0;
     const updated = result?.modifiedCount || 0;
 
     return res.json({
@@ -217,24 +229,27 @@ export const importCentersManual = async (req, res) => {
     });
   } catch (e) {
     console.error("importCentersManual error:", e);
-    return res.status(500).json({ message: "server error", error: e.message });
+    return res.status(500).json({
+      message: "server error",
+      error: e.message,
+    });
   }
 };
 
 // ====================================================
-// ✅ OPTIONAL (later): import Damietta centers from Google Places
+// ✅ OPTIONAL: import Damietta centers from Google Places
 // POST /api/centers/import/damietta
 // ====================================================
 export const importDamiettaCenters = async (req, res) => {
   try {
-    const key = process.env.GOOGLE_MAPS_API_KEY;
+    const key = String(process.env.GOOGLE_MAPS_API_KEY || "").trim();
+
     if (!key) {
-      return res
-        .status(400)
-        .json({ message: "Missing GOOGLE_MAPS_API_KEY in .env" });
+      return res.status(400).json({
+        message: "Missing GOOGLE_MAPS_API_KEY in backend .env",
+      });
     }
 
-    // ⚠️ Will fail without Billing enabled.
     const query = "car repair";
     const radius = 25000;
 
@@ -245,10 +260,15 @@ export const importDamiettaCenters = async (req, res) => {
     while (pages < 3) {
       let url =
         `https://maps.googleapis.com/maps/api/place/textsearch/json?` +
-        `query=${encodeURIComponent(query)}&location=${DAMIETTA_CENTER.lat},${DAMIETTA_CENTER.lng}` +
-        `&radius=${radius}&key=${key}&language=ar`;
+        `query=${encodeURIComponent(query)}` +
+        `&location=${DAMIETTA_CENTER.lat},${DAMIETTA_CENTER.lng}` +
+        `&radius=${radius}` +
+        `&key=${key}` +
+        `&language=ar`;
 
-      if (nextPageToken) url += `&pagetoken=${nextPageToken}`;
+      if (nextPageToken) {
+        url += `&pagetoken=${nextPageToken}`;
+      }
 
       const data = await googleGET(url);
 
@@ -284,11 +304,14 @@ export const importDamiettaCenters = async (req, res) => {
 
     for (const p of places) {
       const placeId = p.place_id;
+      if (!placeId) continue;
 
       const detailsUrl =
-        `https://maps.googleapis.com/maps/api/place/details/json?place_id=${placeId}` +
+        `https://maps.googleapis.com/maps/api/place/details/json?` +
+        `place_id=${placeId}` +
         `&fields=place_id,name,formatted_address,formatted_phone_number,rating,user_ratings_total,geometry,types,photos` +
-        `&key=${key}&language=ar`;
+        `&key=${key}` +
+        `&language=ar`;
 
       const det = await googleGET(detailsUrl);
       if (det.status !== "OK") continue;
@@ -296,12 +319,17 @@ export const importDamiettaCenters = async (req, res) => {
       const d = det.result;
       const lat = d?.geometry?.location?.lat;
       const lng = d?.geometry?.location?.lng;
+
       if (!isFiniteNumber(lat) || !isFiniteNumber(lng)) continue;
 
       let imageUrl = "";
-      if (d.photos?.length > 0 && d.photos[0].photo_reference) {
-        const ref = d.photos[0].photo_reference;
-        imageUrl = `https://maps.googleapis.com/maps/api/place/photo?maxwidth=800&photo_reference=${ref}&key=${key}`;
+      if (Array.isArray(d.photos) && d.photos.length > 0) {
+        const ref = d.photos[0]?.photo_reference;
+        if (ref) {
+          imageUrl =
+            `https://maps.googleapis.com/maps/api/place/photo?` +
+            `maxwidth=800&photo_reference=${ref}&key=${key}`;
+        }
       }
 
       const doc = {
@@ -319,13 +347,13 @@ export const importDamiettaCenters = async (req, res) => {
         location: { type: "Point", coordinates: [lng, lat] },
       };
 
-      const r = await Center.findOneAndUpdate(
+      const existing = await Center.findOneAndUpdate(
         { placeId: doc.placeId },
         { $set: doc },
         { upsert: true, new: false }
       );
 
-      if (r) updated += 1;
+      if (existing) updated += 1;
       else inserted += 1;
 
       await sleep(80);
@@ -340,6 +368,9 @@ export const importDamiettaCenters = async (req, res) => {
     });
   } catch (e) {
     console.error("importDamiettaCenters error:", e);
-    return res.status(500).json({ message: "server error", error: e.message });
+    return res.status(500).json({
+      message: "server error",
+      error: e.message,
+    });
   }
 };

@@ -6,6 +6,8 @@ import cors from "cors";
 import helmet from "helmet";
 import mongoose from "mongoose";
 import os from "os";
+import path from "path";
+import { fileURLToPath } from "url";
 import { Server } from "socket.io";
 
 import connectDB from "./config/db.js";
@@ -25,8 +27,9 @@ import maintenanceRoutes from "./routes/maintenance.routes.js";
 import supportChatRoutes from "./routes/supportChatRoutes.js";
 import centerRoutes from "./routes/centerRoutes.js";
 import orderEstimateRoutes from "./routes/orderEstimate.routes.js";
+import mapsRoutes from "./routes/maps.routes.js";
 
-// ✅ AI routes (Photo Diagnosis)
+// AI routes
 import aiRoutes from "./routes/aiRoutes.js";
 
 // Socket modules
@@ -34,30 +37,27 @@ import { attachSupportChatSocket } from "./socket/supportChatSocket.js";
 import Order from "./models/orderModel.js";
 import Center from "./models/centerModel.js";
 
-dotenv.config();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+dotenv.config({ path: path.join(__dirname, ".env") });
 
 const app = express();
 const server = http.createServer(app);
 
 // ===================== ENV =====================
-// Render بيحط NODE_ENV=production غالبًا
 const IS_PROD = process.env.NODE_ENV === "production";
-
-// ✅ الأهم: Render بيدي PORT لازم تستخدمه
 const PORT = Number(process.env.PORT || 5555);
-
-// ✅ لازم تسمع على 0.0.0.0 في الاستضافة
-const HOST = "0.0.0.0";
-
-// طلبات أوبر لازم يكون ليها timeout
+const HOST = process.env.HOST || "0.0.0.0";
 const ORDER_TIMEOUT_SEC = Number(process.env.ORDER_TIMEOUT_SEC || 60);
 
-// PRODUCTION: origins من env
-// مثال: CORS_ORIGINS=https://doctorcar.app,https://admin.doctorcar.app
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
+
+// ===================== App Settings =====================
+app.set("trust proxy", 1);
 
 // ===================== Mongoose =====================
 mongoose.set("autoIndex", !IS_PROD);
@@ -72,36 +72,38 @@ app.use(
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: true }));
 
-// ===================== CORS =====================
-// ✅ تعديل مهم: لو Production ومش محدد CORS_ORIGINS، نخليه يفتح بدل مايقفل كل حاجة بالغلط
-const corsOptions = IS_PROD
-  ? {
-      origin: (origin, cb) => {
-        // موبايل/بوستمان ساعات origin = undefined
-        if (!origin) return cb(null, true);
+// ===================== CORS Helpers =====================
+function isOriginAllowed(origin) {
+  if (!origin) return true;
 
-        // لو مفيش origins متحددة في env -> اسمح (عشان ما تقعش deployment)
-        if (CORS_ORIGINS.length === 0) return cb(null, true);
+  if (!IS_PROD) return true;
 
-        if (CORS_ORIGINS.includes(origin)) return cb(null, true);
-        return cb(new Error(`CORS blocked: ${origin}`));
-      },
-      credentials: true,
-      methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization"],
-    }
-  : {
-      origin: "*",
-      credentials: false,
-      methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization"],
-    };
+  if (CORS_ORIGINS.length === 0) return true;
+
+  return CORS_ORIGINS.includes(origin);
+}
+
+const corsOptions = {
+  origin: (origin, cb) => {
+    if (isOriginAllowed(origin)) return cb(null, true);
+    return cb(new Error(`CORS blocked: ${origin}`));
+  },
+  credentials: IS_PROD,
+  methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
 
 app.use(cors(corsOptions));
-app.options("*", cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 
-// ===================== Debug Logger (DEV فقط) =====================
+// ===================== Debug Logger =====================
 if (!IS_PROD) {
+  console.log("GOOGLE WEB KEY LOADED:", !!process.env.GOOGLE_MAPS_API_KEY);
+  console.log(
+    "GOOGLE SERVER KEY LOADED:",
+    !!process.env.GOOGLE_SERVER_MAPS_KEY
+  );
+
   app.use((req, res, next) => {
     console.log("➡️", req.method, req.url);
     next();
@@ -118,30 +120,37 @@ app.get("/api/health", (req, res) => {
     ok: true,
     message: "API is healthy ✅",
     port: PORT,
+    host: HOST,
     db: mongoose.connection?.readyState,
     env: process.env.NODE_ENV || "development",
+    googleWebKeyLoaded: !!process.env.GOOGLE_MAPS_API_KEY,
+    googleServerKeyLoaded: !!process.env.GOOGLE_SERVER_MAPS_KEY,
+  });
+});
+
+app.get("/api/debug/network", (req, res) => {
+  res.json({
+    ok: true,
+    host: HOST,
+    port: PORT,
+    localIP: getLocalIP(),
+    urlFromSameWifi: `http://${getLocalIP()}:${PORT}`,
+    note: "لو بتجرب من Android Emulator استخدم 10.0.2.2 بدل localhost",
   });
 });
 
 // ===================== Socket =====================
 export const io = new Server(server, {
-  cors: IS_PROD
-    ? {
-        // ✅ نفس منطق CORS: لو مفيش origins محددة اسمح
-        origin: (origin, cb) => {
-          if (!origin) return cb(null, true);
-          if (CORS_ORIGINS.length === 0) return cb(null, true);
-          if (CORS_ORIGINS.includes(origin)) return cb(null, true);
-          return cb(new Error(`Socket CORS blocked: ${origin}`));
-        },
-        credentials: true,
-        methods: ["GET", "POST"],
-      }
-    : { origin: "*", methods: ["GET", "POST"] },
-
-  // ✅ مهم لتقليل timeouts على الموبايل
+  cors: {
+    origin: (origin, cb) => {
+      if (isOriginAllowed(origin)) return cb(null, true);
+      return cb(new Error(`Socket CORS blocked: ${origin}`));
+    },
+    credentials: IS_PROD,
+    methods: ["GET", "POST"],
+  },
   transports: ["websocket", "polling"],
-  allowEIO3: true, // اختياري
+  allowEIO3: true,
   pingTimeout: 20000,
   pingInterval: 25000,
 });
@@ -149,13 +158,9 @@ export const io = new Server(server, {
 // techId -> socketId
 export const onlineTechnicians = new Map();
 
-// ✅ orderId -> timeoutTimer
+// orderId -> timeout timer
 const orderTimeoutTimers = new Map();
 
-/**
- * جدولة timeout للطلب (Uber-like)
- * لو محدش قبل خلال ORDER_TIMEOUT_SEC → ابعت timeout للمستخدم/الروم
- */
 function scheduleOrderTimeout(orderId, userId) {
   try {
     clearOrderTimeout(orderId);
@@ -185,6 +190,7 @@ function scheduleOrderTimeout(orderId, userId) {
         };
 
         io.to(String(orderId)).emit("orderStatusUpdated", payload);
+
         if (userId) {
           io.to(`user:${String(userId)}`).emit("order:timeout", payload);
           io.to(`user:${String(userId)}`).emit("orderStatusUpdated", payload);
@@ -211,7 +217,7 @@ function clearOrderTimeout(orderId) {
   orderTimeoutTimers.delete(key);
 }
 
-// ✅ تمرير io لأي controller
+// pass io to controllers
 app.use((req, res, next) => {
   req.io = io;
   next();
@@ -223,18 +229,14 @@ app.use("/api/vehicles", vehicleRoutes);
 app.use("/api/services", serviceRoutes);
 app.use("/api/technicians", technicianRoutes);
 app.use("/api/wallet", walletRoutes);
-
-// ✅ AI routes
 app.use("/api/ai", aiRoutes);
+app.use("/api/maps", mapsRoutes);
 
-// ✅ IMPORTANT ORDER ROUTES
-// ✅ Hook لازم يكون قبل orderRoutes عشان يمسك res.json
 app.use("/api/orders", (req, res, next) => {
   const _json = res.json.bind(res);
 
   res.json = (body) => {
     try {
-      // نفعّل فقط على create order
       if (req.method === "POST" && req.originalUrl === "/api/orders") {
         const statusCode = res.statusCode;
         if (statusCode === 201 && body?.order?._id) {
@@ -257,8 +259,6 @@ app.use("/api/orders", (req, res, next) => {
 });
 
 app.use("/api/orders", orderRoutes);
-
-// ✅ estimate routes
 app.use("/api/orders", orderEstimateRoutes);
 
 app.use("/api/payments", paymentRoutes);
@@ -269,7 +269,7 @@ app.use("/api/car-types", carTypesRoutes);
 app.use("/api/support", supportChatRoutes);
 app.use("/api/centers", centerRoutes);
 
-// ===================== TEST: Fake Order (DEV فقط) =====================
+// ===================== DEV TEST =====================
 if (!IS_PROD) {
   app.post("/api/test/fake-order", (req, res) => {
     const fakeOrder = {
@@ -292,7 +292,6 @@ if (!IS_PROD) {
 io.on("connection", (socket) => {
   console.log("🟢 Socket connected:", socket.id);
 
-  // Support chat
   try {
     attachSupportChatSocket(io, socket);
     console.log("💬 Support chat attached:", socket.id);
@@ -300,14 +299,13 @@ io.on("connection", (socket) => {
     console.warn("⚠️ supportChat attach error:", e?.message || e);
   }
 
-  // user online -> join user room
   socket.on("user:online", ({ userId }) => {
     if (!userId) return;
+
     socket.join(`user:${String(userId)}`);
     console.log(`👤 user online: ${userId} -> ${socket.id}`);
   });
 
-  // technician online -> join rooms + map
   socket.on("technician:online", ({ technicianId }) => {
     if (!technicianId) return;
 
@@ -326,7 +324,6 @@ io.on("connection", (socket) => {
     console.log(`🛠️ technician online: ${techId} -> ${socket.id}`);
   });
 
-  // ✅ join order room (يدعم String أو Object)
   socket.on("joinOrderRoom", (payload) => {
     const orderId =
       typeof payload === "string" ? payload : payload?.orderId || payload?._id;
@@ -334,10 +331,15 @@ io.on("connection", (socket) => {
     if (!orderId) return;
 
     socket.join(String(orderId));
+
+    socket.emit("joinOrderRoom:ok", {
+      orderId: String(orderId),
+      socketId: socket.id,
+    });
+
     console.log(`📦 joined order room: ${String(orderId)} -> ${socket.id}`);
   });
 
-  // ✅ leave order room
   socket.on("leaveOrderRoom", (payload) => {
     const orderId =
       typeof payload === "string" ? payload : payload?.orderId || payload?._id;
@@ -345,10 +347,101 @@ io.on("connection", (socket) => {
     if (!orderId) return;
 
     socket.leave(String(orderId));
+
+    socket.emit("leaveOrderRoom:ok", {
+      orderId: String(orderId),
+      socketId: socket.id,
+    });
+
     console.log(`📦 left order room: ${String(orderId)} -> ${socket.id}`);
   });
 
-  // ✅ ORDER CANCEL
+  socket.on("technician:location:update", async (payload = {}) => {
+    try {
+      const technicianId = payload.technicianId
+        ? String(payload.technicianId)
+        : null;
+
+      const orderId = payload.orderId ? String(payload.orderId) : null;
+
+      const rawLoc = payload.location || {};
+      const lat = Number(rawLoc.lat ?? payload.lat);
+      const lng = Number(rawLoc.lng ?? payload.lng);
+
+      const heading =
+        rawLoc.heading != null
+          ? Number(rawLoc.heading)
+          : payload.heading != null
+            ? Number(payload.heading)
+            : null;
+
+      const speed =
+        rawLoc.speed != null
+          ? Number(rawLoc.speed)
+          : payload.speed != null
+            ? Number(payload.speed)
+            : null;
+
+      if (!technicianId || !orderId) return;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+      const locationPayload = {
+        orderId,
+        technicianId,
+        location: {
+          lat,
+          lng,
+          ...(heading != null && Number.isFinite(heading) ? { heading } : {}),
+          ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
+        },
+        ...(heading != null && Number.isFinite(heading) ? { heading } : {}),
+        ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
+        ts: payload.ts || new Date().toISOString(),
+      };
+
+      socket.emit("technician:location:ack", {
+        ok: true,
+        orderId,
+        technicianId,
+        ts: new Date().toISOString(),
+      });
+
+      socket.to(orderId).emit("technicianLocationUpdate", locationPayload);
+      socket.to(orderId).emit("technician:location:updated", locationPayload);
+
+      try {
+        await Order.findByIdAndUpdate(
+          orderId,
+          {
+            $set: {
+              "tracking.lastTechnicianLocation": {
+                lat,
+                lng,
+                ...(heading != null && Number.isFinite(heading)
+                  ? { heading }
+                  : {}),
+                ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
+                updatedAt: new Date(),
+              },
+            },
+          },
+          { new: false }
+        );
+      } catch (dbErr) {
+        console.warn(
+          "⚠️ tracking location db update failed:",
+          dbErr?.message || dbErr
+        );
+      }
+
+      console.log(
+        `📍 technician live location -> order ${orderId} | tech ${technicianId} | ${lat}, ${lng}`
+      );
+    } catch (e) {
+      console.error("❌ technician:location:update:", e?.message || e);
+    }
+  });
+
   socket.on("order:cancel", async ({ orderId, userId }) => {
     if (!orderId) return;
 
@@ -369,7 +462,6 @@ io.on("connection", (socket) => {
       order.status = "canceled";
       await order.save();
 
-      // ✅ وقف timeout
       clearOrderTimeout(orderId);
 
       const payload = {
@@ -392,15 +484,15 @@ io.on("connection", (socket) => {
     }
   });
 
-  /**
-   * ✅ ORDER ACCEPT (Uber-like)
-   */
   socket.on("order:accept", async ({ orderId, technicianId }) => {
     if (!orderId || !technicianId) return;
 
     try {
       const updated = await Order.findOneAndUpdate(
-        { _id: orderId, status: { $in: ["pending", "searching", "contacting"] } },
+        {
+          _id: orderId,
+          status: { $in: ["pending", "searching", "contacting"] },
+        },
         {
           $set: {
             status: "assigned",
@@ -419,7 +511,6 @@ io.on("connection", (socket) => {
         return;
       }
 
-      // ✅ وقف timeout أول ما اتقبل
       clearOrderTimeout(orderId);
 
       const payload = updated.toObject ? updated.toObject() : updated;
@@ -447,7 +538,10 @@ io.on("connection", (socket) => {
       console.log(`✅ Order assigned: ${orderId} by tech ${technicianId}`);
     } catch (e) {
       console.error("❌ order:accept:", e?.message || e);
-      socket.emit("order:accept:failed", { orderId, reason: "Server error" });
+      socket.emit("order:accept:failed", {
+        orderId,
+        reason: "Server error",
+      });
     }
   });
 
@@ -464,33 +558,54 @@ io.on("connection", (socket) => {
         break;
       }
     }
+
     console.log("🔴 Socket disconnected:", socket.id);
   });
 });
 
-// ===================== Endpoint مساعد (اختياري) =====================
+// ===================== Helper endpoint =====================
 app.post("/api/orders/:id/start-timeout", async (req, res) => {
   try {
     const orderId = String(req.params.id);
     const order = await Order.findById(orderId);
-    if (!order)
-      return res.status(404).json({ success: false, message: "Order not found" });
+
+    if (!order) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Order not found" });
+    }
 
     const userId = order.user?._id || order.user;
     scheduleOrderTimeout(orderId, userId);
 
-    return res.json({ success: true, orderId, timeoutSec: ORDER_TIMEOUT_SEC });
+    return res.json({
+      success: true,
+      orderId,
+      timeoutSec: ORDER_TIMEOUT_SEC,
+    });
   } catch (e) {
-    return res
-      .status(500)
-      .json({ success: false, message: e?.message || "Server error" });
+    return res.status(500).json({
+      success: false,
+      message: e?.message || "Server error",
+    });
   }
+});
+
+// ===================== 404 Handler =====================
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
 });
 
 // ===================== Error Handler =====================
 app.use((err, req, res, next) => {
   console.error("🔥 Unhandled error:", err);
-  res.status(500).json({
+
+  const statusCode = err?.status || err?.statusCode || 500;
+
+  res.status(statusCode).json({
     success: false,
     message: err?.message || "Server error",
   });
@@ -499,11 +614,15 @@ app.use((err, req, res, next) => {
 // ===================== Utils =====================
 function getLocalIP() {
   const interfaces = os.networkInterfaces();
+
   for (const name of Object.keys(interfaces)) {
     for (const iface of interfaces[name] || []) {
-      if (iface.family === "IPv4" && !iface.internal) return iface.address;
+      if (iface.family === "IPv4" && !iface.internal) {
+        return iface.address;
+      }
     }
   }
+
   return "localhost";
 }
 
@@ -513,7 +632,6 @@ async function startServer() {
     await connectDB();
   } catch (e) {
     console.error("⚠️ DB connect failed:", e?.message || e);
-    // ✅ على Render لو DB وقعت، الأفضل توقف عشان الخدمة تبقى واضحة إنها فاشلة
     if (IS_PROD) process.exit(1);
   }
 
@@ -526,7 +644,6 @@ async function startServer() {
     }
   }
 
-  // ✅ Render-ready: listen on 0.0.0.0 + PORT from env
   server.listen(PORT, HOST, () => {
     console.log("====================================");
     console.log("🚀 Doctor Car Backend Running ✅");
@@ -534,8 +651,10 @@ async function startServer() {
     console.log(`🧷 Bound: http://${HOST}:${PORT}`);
     if (!IS_PROD) {
       console.log(`📱 Network (DEV): http://${getLocalIP()}:${PORT}`);
+      console.log(`❤️ Health: http://${getLocalIP()}:${PORT}/api/health`);
     }
     console.log(`⏱️ Order Timeout: ${ORDER_TIMEOUT_SEC}s`);
+    console.log("🗺️ Maps Directions: /api/maps/directions");
     console.log("====================================");
   });
 
@@ -544,6 +663,7 @@ async function startServer() {
       console.error(`❌ Port ${PORT} is already in use.`);
       process.exit(1);
     }
+
     console.error("❌ Server error:", err?.message || err);
     process.exit(1);
   });
@@ -557,6 +677,7 @@ startServer().catch((e) => {
 // ===================== Shutdown =====================
 async function gracefulShutdown(signal) {
   console.log(`🧹 Graceful shutdown... (${signal})`);
+
   try {
     await mongoose.connection.close();
   } catch {}
