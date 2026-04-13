@@ -50,6 +50,8 @@ const IS_PROD = process.env.NODE_ENV === "production";
 const PORT = Number(process.env.PORT || 5555);
 const HOST = process.env.HOST || "0.0.0.0";
 const ORDER_TIMEOUT_SEC = Number(process.env.ORDER_TIMEOUT_SEC || 60);
+const BODY_LIMIT = process.env.BODY_LIMIT || "2mb";
+const SOCKET_PATH = process.env.SOCKET_PATH || "/socket.io";
 
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
   .split(",")
@@ -61,20 +63,23 @@ app.set("trust proxy", 1);
 
 // ===================== Mongoose =====================
 mongoose.set("autoIndex", !IS_PROD);
+mongoose.set("bufferCommands", false);
 
 // ===================== Security + Parsing =====================
 app.use(
   helmet({
     crossOriginResourcePolicy: false,
+    crossOriginOpenerPolicy: false,
+    contentSecurityPolicy: false,
   })
 );
 
-app.use(express.json({ limit: "2mb" }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: BODY_LIMIT }));
+app.use(express.urlencoded({ extended: true, limit: BODY_LIMIT }));
 
 // ===================== CORS Helpers =====================
 function isOriginAllowed(origin) {
-  if (!origin) return true;
+  if (!origin) return true; // mobile / postman / native apps
 
   if (!IS_PROD) return true;
 
@@ -88,13 +93,26 @@ const corsOptions = {
     if (isOriginAllowed(origin)) return cb(null, true);
     return cb(new Error(`CORS blocked: ${origin}`));
   },
-  credentials: IS_PROD,
-  methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "Accept",
+    "Origin",
+    "X-Requested-With",
+  ],
 };
 
 app.use(cors(corsOptions));
-app.options(/.*/, cors(corsOptions));
+
+// مهم للـ preflight
+app.use((req, res, next) => {
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+  return next();
+});
 
 // ===================== Debug Logger =====================
 if (!IS_PROD) {
@@ -104,8 +122,38 @@ if (!IS_PROD) {
     !!process.env.GOOGLE_SERVER_MAPS_KEY
   );
 
+  if (CORS_ORIGINS.length > 0) {
+    console.log("CORS_ORIGINS:", CORS_ORIGINS);
+  } else {
+    console.log("CORS_ORIGINS: [DEV MODE => allow all origins]");
+  }
+
   app.use((req, res, next) => {
-    console.log("➡️", req.method, req.url);
+    const startedAt = Date.now();
+
+    console.log(
+      "➡️",
+      req.method,
+      req.originalUrl,
+      "| origin:",
+      req.headers.origin || "N/A",
+      "| ip:",
+      req.ip || req.socket?.remoteAddress || "N/A"
+    );
+
+    res.on("finish", () => {
+      const ms = Date.now() - startedAt;
+      console.log(
+        "⬅️",
+        req.method,
+        req.originalUrl,
+        "| status:",
+        res.statusCode,
+        "|",
+        `${ms}ms`
+      );
+    });
+
     next();
   });
 }
@@ -116,37 +164,102 @@ app.get("/", (req, res) => {
 });
 
 app.get("/api/health", (req, res) => {
+  const dbState = mongoose.connection?.readyState ?? 0;
+
+  const dbStateMap = {
+    0: "disconnected",
+    1: "connected",
+    2: "connecting",
+    3: "disconnecting",
+  };
+
   res.json({
     ok: true,
     message: "API is healthy ✅",
     port: PORT,
     host: HOST,
-    db: mongoose.connection?.readyState,
+    db: {
+      readyState: dbState,
+      status: dbStateMap[dbState] || "unknown",
+      connected: dbState === 1,
+      name: mongoose.connection?.name || null,
+      host: mongoose.connection?.host || null,
+    },
     env: process.env.NODE_ENV || "development",
     googleWebKeyLoaded: !!process.env.GOOGLE_MAPS_API_KEY,
     googleServerKeyLoaded: !!process.env.GOOGLE_SERVER_MAPS_KEY,
+    socketPath: SOCKET_PATH,
+    bestLocalIP: getBestLocalIP(),
+    allLocalIPs: getAllLocalIPv4(),
+    uptimeSec: Math.round(process.uptime()),
+    now: new Date().toISOString(),
   });
 });
 
 app.get("/api/debug/network", (req, res) => {
+  const localIP = getBestLocalIP();
+
   res.json({
     ok: true,
     host: HOST,
     port: PORT,
-    localIP: getLocalIP(),
-    urlFromSameWifi: `http://${getLocalIP()}:${PORT}`,
+    localIP,
+    allIPs: getAllLocalIPv4(),
+    urlFromSameWifi: `http://${localIP}:${PORT}`,
+    healthUrl: `http://${localIP}:${PORT}/api/health`,
+    socketUrl: `http://${localIP}:${PORT}`,
     note: "لو بتجرب من Android Emulator استخدم 10.0.2.2 بدل localhost",
   });
 });
 
+app.get("/api/debug/socket", (req, res) => {
+  res.json({
+    ok: true,
+    socketPath: SOCKET_PATH,
+    transports: ["websocket", "polling"],
+    onlineTechnicians: onlineTechnicians.size,
+  });
+});
+
+// ===================== DB Guard =====================
+function dbReadyGuard(req, res, next) {
+  const openPaths = new Set([
+    "/",
+    "/api/health",
+    "/api/debug/network",
+    "/api/debug/socket",
+  ]);
+
+  if (!IS_PROD) {
+    openPaths.add("/api/test/fake-order");
+  }
+
+  if (openPaths.has(req.path) || req.path.startsWith(SOCKET_PATH)) {
+    return next();
+  }
+
+  if (mongoose.connection?.readyState !== 1) {
+    return res.status(503).json({
+      success: false,
+      message: "Database not connected",
+      code: "DB_UNAVAILABLE",
+    });
+  }
+
+  return next();
+}
+
+app.use(dbReadyGuard);
+
 // ===================== Socket =====================
 export const io = new Server(server, {
+  path: SOCKET_PATH,
   cors: {
     origin: (origin, cb) => {
       if (isOriginAllowed(origin)) return cb(null, true);
       return cb(new Error(`Socket CORS blocked: ${origin}`));
     },
-    credentials: IS_PROD,
+    credentials: true,
     methods: ["GET", "POST"],
   },
   transports: ["websocket", "polling"],
@@ -161,21 +274,41 @@ export const onlineTechnicians = new Map();
 // orderId -> timeout timer
 const orderTimeoutTimers = new Map();
 
+function clearOrderTimeout(orderId) {
+  const key = String(orderId);
+  const old = orderTimeoutTimers.get(key);
+  if (old) clearTimeout(old);
+  orderTimeoutTimers.delete(key);
+}
+
 function scheduleOrderTimeout(orderId, userId) {
   try {
+    if (!orderId) return;
+
     clearOrderTimeout(orderId);
 
-    const t = setTimeout(async () => {
+    const timer = setTimeout(async () => {
       try {
+        if (mongoose.connection?.readyState !== 1) {
+          console.warn(
+            `⚠️ Skipping timeout handler for order ${orderId}: DB not connected`
+          );
+          return;
+        }
+
         const order = await Order.findById(orderId);
         if (!order) return;
 
         const st = String(order.status || "");
         if (
-          st === "assigned" ||
-          st === "accepted" ||
-          st === "in_progress" ||
-          st === "completed"
+          [
+            "assigned",
+            "accepted",
+            "in_progress",
+            "completed",
+            "canceled",
+            "timeout",
+          ].includes(st)
         ) {
           return;
         }
@@ -204,17 +337,10 @@ function scheduleOrderTimeout(orderId, userId) {
       }
     }, ORDER_TIMEOUT_SEC * 1000);
 
-    orderTimeoutTimers.set(String(orderId), t);
+    orderTimeoutTimers.set(String(orderId), timer);
   } catch (e) {
     console.error("❌ scheduleOrderTimeout:", e?.message || e);
   }
-}
-
-function clearOrderTimeout(orderId) {
-  const key = String(orderId);
-  const old = orderTimeoutTimers.get(key);
-  if (old) clearTimeout(old);
-  orderTimeoutTimers.delete(key);
 }
 
 // pass io to controllers
@@ -232,27 +358,32 @@ app.use("/api/wallet", walletRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/maps", mapsRoutes);
 
+// Hook before order routes
 app.use("/api/orders", (req, res, next) => {
-  const _json = res.json.bind(res);
+  const originalJson = res.json.bind(res);
 
   res.json = (body) => {
     try {
-      if (req.method === "POST" && req.originalUrl === "/api/orders") {
-        const statusCode = res.statusCode;
-        if (statusCode === 201 && body?.order?._id) {
-          const orderId = String(body.order._id);
-          const userId = String(body.order.user?._id || body.order.user || "");
-          scheduleOrderTimeout(orderId, userId);
-          console.log(
-            `⏱️ Timeout scheduled from hook: ${orderId} (${ORDER_TIMEOUT_SEC}s)`
-          );
-        }
+      const isCreateOrderRequest =
+        req.method === "POST" &&
+        req.baseUrl === "/api/orders" &&
+        (req.path === "/" || req.path === "");
+
+      if (isCreateOrderRequest && res.statusCode === 201 && body?.order?._id) {
+        const orderId = String(body.order._id);
+        const userId = String(body.order.user?._id || body.order.user || "");
+
+        scheduleOrderTimeout(orderId, userId);
+
+        console.log(
+          `⏱️ Timeout scheduled from hook: ${orderId} (${ORDER_TIMEOUT_SEC}s)`
+        );
       }
     } catch (e) {
       console.warn("⚠️ timeout hook failed:", e?.message || e);
     }
 
-    return _json(body);
+    return originalJson(body);
   };
 
   next();
@@ -284,7 +415,8 @@ if (!IS_PROD) {
 
     io.to("technicians").emit("order:new", fakeOrder);
     console.log("🧪 Fake order emitted to technicians:", fakeOrder);
-    res.json({ ok: true, sentTo: "technicians" });
+
+    return res.json({ ok: true, sentTo: "technicians" });
   });
 }
 
@@ -299,14 +431,16 @@ io.on("connection", (socket) => {
     console.warn("⚠️ supportChat attach error:", e?.message || e);
   }
 
-  socket.on("user:online", ({ userId }) => {
+  socket.on("user:online", (payload = {}) => {
+    const { userId } = payload;
     if (!userId) return;
 
     socket.join(`user:${String(userId)}`);
     console.log(`👤 user online: ${userId} -> ${socket.id}`);
   });
 
-  socket.on("technician:online", ({ technicianId }) => {
+  socket.on("technician:online", (payload = {}) => {
+    const { technicianId } = payload;
     if (!technicianId) return;
 
     const techId = String(technicianId);
@@ -358,10 +492,17 @@ io.on("connection", (socket) => {
 
   socket.on("technician:location:update", async (payload = {}) => {
     try {
+      if (mongoose.connection?.readyState !== 1) {
+        socket.emit("technician:location:ack", {
+          ok: false,
+          reason: "Database not connected",
+        });
+        return;
+      }
+
       const technicianId = payload.technicianId
         ? String(payload.technicianId)
         : null;
-
       const orderId = payload.orderId ? String(payload.orderId) : null;
 
       const rawLoc = payload.location || {};
@@ -417,9 +558,7 @@ io.on("connection", (socket) => {
               "tracking.lastTechnicianLocation": {
                 lat,
                 lng,
-                ...(heading != null && Number.isFinite(heading)
-                  ? { heading }
-                  : {}),
+                ...(heading != null && Number.isFinite(heading) ? { heading } : {}),
                 ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
                 updatedAt: new Date(),
               },
@@ -442,20 +581,34 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("order:cancel", async ({ orderId, userId }) => {
+  socket.on("order:cancel", async (payload = {}) => {
+    const { orderId, userId } = payload;
     if (!orderId) return;
 
     try {
+      if (mongoose.connection?.readyState !== 1) {
+        socket.emit("order:cancel:failed", {
+          orderId,
+          reason: "Database not connected",
+        });
+        return;
+      }
+
       const order = await Order.findById(orderId);
-      if (!order) return;
+      if (!order) {
+        socket.emit("order:cancel:failed", {
+          orderId,
+          reason: "Order not found",
+        });
+        return;
+      }
 
       const st = String(order.status || "");
-      if (
-        st === "assigned" ||
-        st === "accepted" ||
-        st === "in_progress" ||
-        st === "completed"
-      ) {
+      if (["assigned", "accepted", "in_progress", "completed"].includes(st)) {
+        socket.emit("order:cancel:failed", {
+          orderId,
+          reason: "Order cannot be canceled in current status",
+        });
         return;
       }
 
@@ -464,30 +617,43 @@ io.on("connection", (socket) => {
 
       clearOrderTimeout(orderId);
 
-      const payload = {
+      const payloadOut = {
         orderId: String(orderId),
         status: "canceled",
         message: "تم إلغاء الطلب",
       };
 
-      io.to(String(orderId)).emit("orderStatusUpdated", payload);
+      io.to(String(orderId)).emit("orderStatusUpdated", payloadOut);
 
       const uid = userId || order.user?._id || order.user;
       if (uid) {
-        io.to(`user:${String(uid)}`).emit("order:canceled", payload);
-        io.to(`user:${String(uid)}`).emit("orderStatusUpdated", payload);
+        io.to(`user:${String(uid)}`).emit("order:canceled", payloadOut);
+        io.to(`user:${String(uid)}`).emit("orderStatusUpdated", payloadOut);
       }
 
       console.log(`🛑 Order canceled: ${orderId}`);
     } catch (e) {
       console.error("❌ order:cancel:", e?.message || e);
+      socket.emit("order:cancel:failed", {
+        orderId,
+        reason: "Server error",
+      });
     }
   });
 
-  socket.on("order:accept", async ({ orderId, technicianId }) => {
+  socket.on("order:accept", async (payload = {}) => {
+    const { orderId, technicianId } = payload;
     if (!orderId || !technicianId) return;
 
     try {
+      if (mongoose.connection?.readyState !== 1) {
+        socket.emit("order:accept:failed", {
+          orderId,
+          reason: "Database not connected",
+        });
+        return;
+      }
+
       const updated = await Order.findOneAndUpdate(
         {
           _id: orderId,
@@ -513,13 +679,13 @@ io.on("connection", (socket) => {
 
       clearOrderTimeout(orderId);
 
-      const payload = updated.toObject ? updated.toObject() : updated;
+      const payloadOut = updated.toObject ? updated.toObject() : updated;
 
-      socket.emit("order:accepted", payload);
+      socket.emit("order:accepted", payloadOut);
 
-      const userId = payload.user?._id || payload.user;
+      const userId = payloadOut.user?._id || payloadOut.user;
       if (userId) {
-        io.to(`user:${String(userId)}`).emit("order:accepted", payload);
+        io.to(`user:${String(userId)}`).emit("order:accepted", payloadOut);
         io.to(`user:${String(userId)}`).emit("orderStatusUpdated", {
           orderId: String(orderId),
           status: "assigned",
@@ -545,12 +711,14 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("order:reject", ({ orderId, technicianId }) => {
+  socket.on("order:reject", (payload = {}) => {
+    const { orderId, technicianId } = payload;
     if (!orderId || !technicianId) return;
+
     console.log(`❌ Order rejected: ${orderId} by tech ${technicianId}`);
   });
 
-  socket.on("disconnect", () => {
+  socket.on("disconnect", (reason) => {
     for (const [techId, sId] of onlineTechnicians.entries()) {
       if (sId === socket.id) {
         onlineTechnicians.delete(techId);
@@ -559,20 +727,29 @@ io.on("connection", (socket) => {
       }
     }
 
-    console.log("🔴 Socket disconnected:", socket.id);
+    console.log("🔴 Socket disconnected:", socket.id, "| reason:", reason);
   });
 });
 
 // ===================== Helper endpoint =====================
 app.post("/api/orders/:id/start-timeout", async (req, res) => {
   try {
+    if (mongoose.connection?.readyState !== 1) {
+      return res.status(503).json({
+        success: false,
+        message: "Database not connected",
+        code: "DB_UNAVAILABLE",
+      });
+    }
+
     const orderId = String(req.params.id);
     const order = await Order.findById(orderId);
 
     if (!order) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Order not found" });
+      return res.status(404).json({
+        success: false,
+        message: "Order not found",
+      });
     }
 
     const userId = order.user?._id || order.user;
@@ -612,24 +789,60 @@ app.use((err, req, res, next) => {
 });
 
 // ===================== Utils =====================
-function getLocalIP() {
+function getAllLocalIPv4() {
   const interfaces = os.networkInterfaces();
+  const ips = [];
 
   for (const name of Object.keys(interfaces)) {
     for (const iface of interfaces[name] || []) {
       if (iface.family === "IPv4" && !iface.internal) {
-        return iface.address;
+        ips.push({
+          name,
+          address: iface.address,
+          netmask: iface.netmask,
+        });
       }
     }
   }
 
-  return "localhost";
+  return ips;
+}
+
+function getBestLocalIP() {
+  const all = getAllLocalIPv4();
+
+  const wifiLike = all.find(
+    (i) =>
+      /wi-?fi|wireless|wlan/i.test(i.name) ||
+      i.address.startsWith("192.168.") ||
+      i.address.startsWith("10.")
+  );
+  if (wifiLike) return wifiLike.address;
+
+  const nonHyperV = all.find(
+    (i) =>
+      !/vEthernet|Hyper-V|VMware|VirtualBox|Default Switch/i.test(i.name)
+  );
+  if (nonHyperV) return nonHyperV.address;
+
+  return all[0]?.address || "localhost";
 }
 
 // ===================== Start =====================
 async function startServer() {
+  server.on("error", (err) => {
+    if (err?.code === "EADDRINUSE") {
+      console.error(`❌ Port ${PORT} is already in use.`);
+      process.exit(1);
+    }
+
+    console.error("❌ Server error:", err?.message || err);
+    process.exit(1);
+  });
+
   try {
     await connectDB();
+    console.log("✅ MongoDB connected");
   } catch (e) {
     console.error("⚠️ DB connect failed:", e?.message || e);
     if (IS_PROD) process.exit(1);
@@ -642,30 +855,26 @@ async function startServer() {
     } catch (e) {
       console.warn("⚠️ Center index sync failed:", e?.message || e);
     }
+  } else {
+    console.warn("⚠️ Server started without DB connection");
   }
 
   server.listen(PORT, HOST, () => {
+    const localIP = getBestLocalIP();
+
     console.log("====================================");
     console.log("🚀 Doctor Car Backend Running ✅");
     console.log(`🌍 Port: ${PORT}`);
     console.log(`🧷 Bound: http://${HOST}:${PORT}`);
     if (!IS_PROD) {
-      console.log(`📱 Network (DEV): http://${getLocalIP()}:${PORT}`);
-      console.log(`❤️ Health: http://${getLocalIP()}:${PORT}/api/health`);
+      console.log(`📱 Network (DEV): http://${localIP}:${PORT}`);
+      console.log(`❤️ Health: http://${localIP}:${PORT}/api/health`);
+      console.log(`🔌 Socket: http://${localIP}:${PORT}${SOCKET_PATH}`);
+      console.log(`🧪 Debug Network: http://${localIP}:${PORT}/api/debug/network`);
     }
     console.log(`⏱️ Order Timeout: ${ORDER_TIMEOUT_SEC}s`);
     console.log("🗺️ Maps Directions: /api/maps/directions");
     console.log("====================================");
-  });
-
-  server.on("error", (err) => {
-    if (err?.code === "EADDRINUSE") {
-      console.error(`❌ Port ${PORT} is already in use.`);
-      process.exit(1);
-    }
-
-    console.error("❌ Server error:", err?.message || err);
-    process.exit(1);
   });
 }
 
@@ -679,6 +888,17 @@ async function gracefulShutdown(signal) {
   console.log(`🧹 Graceful shutdown... (${signal})`);
 
   try {
+    for (const timer of orderTimeoutTimers.values()) {
+      clearTimeout(timer);
+    }
+    orderTimeoutTimers.clear();
+  } catch {}
+
+  try {
+    io.close();
+  } catch {}
+
+  try {
     await mongoose.connection.close();
   } catch {}
 
@@ -689,5 +909,5 @@ async function gracefulShutdown(signal) {
   }
 }
 
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.once("SIGINT", () => gracefulShutdown("SIGINT"));
+process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
