@@ -4,131 +4,157 @@ import { onlineTechnicians } from "../server.js";
 
 const router = express.Router();
 
-/**
- * ======================================================
- * 🟢 Create Order (REAL - Uber Style)
- * ======================================================
- */
 router.post("/", async (req, res) => {
   try {
-    const { userId, serviceName, serviceType, location } = req.body;
+    const {
+      userId,
+      user,
+      serviceName,
+      serviceType,
+      location,
+      customerLocation,
+      pickupLocation,
+      address,
+      notes,
+      paymentMethod,
+      vehicle,
+      vehicleId,
+      selectedServices,
+      services,
+    } = req.body;
 
-    // ===============================
-    // Validation
-    // ===============================
+    const finalUserId = userId || user;
+
+    const finalLocation = location || customerLocation || pickupLocation;
+
     if (
-      !userId ||
+      !finalUserId ||
       !serviceName ||
       !serviceType ||
-      !location ||
-      location.lat == null ||
-      location.lng == null
+      !finalLocation ||
+      finalLocation.lat == null ||
+      finalLocation.lng == null
     ) {
       return res.status(400).json({
         success: false,
         message: "⚠️ بيانات ناقصة",
+        required: ["userId/user", "serviceName", "serviceType", "location.lat", "location.lng"],
+        received: req.body,
       });
     }
 
     const io = req.io;
 
-    // ===============================
-    // Create Order
-    // ===============================
     const order = await Order.create({
-      user: userId,
+      user: finalUserId,
       serviceName,
       serviceType,
+
+      selectedServices: Array.isArray(selectedServices)
+        ? selectedServices
+        : serviceType
+          ? [serviceType]
+          : [],
+
+      services: Array.isArray(services)
+        ? services
+        : serviceType
+          ? [serviceType]
+          : [],
+
+      vehicle: vehicle || vehicleId || null,
+      vehicleId: vehicleId || vehicle || null,
+
       location: {
-        lat: location.lat,
-        lng: location.lng,
+        lat: Number(finalLocation.lat),
+        lng: Number(finalLocation.lng),
+        address: finalLocation.address || address || "",
       },
-      status: "searching", // Uber-like
+
+      customerLocation: {
+        lat: Number(finalLocation.lat),
+        lng: Number(finalLocation.lng),
+        address: finalLocation.address || address || "",
+      },
+
+      pickupLocation: {
+        lat: Number(finalLocation.lat),
+        lng: Number(finalLocation.lng),
+        address: finalLocation.address || address || "",
+      },
+
+      address: address || finalLocation.address || "",
+      notes: notes || "",
+
+      payment: {
+        method: paymentMethod || "cash",
+        isPaid: false,
+      },
+
+      status: "pending",
     });
 
-    // payload للمستخدم
-    const searchingPayload = {
-      orderId: String(order._id),
-      status: "searching",
-      message: "جارٍ البحث عن أقرب فني…",
-    };
-
-    if (io) {
-      // للمستخدم صاحب الطلب فقط
-      io.to(`user:${String(userId)}`).emit("orderStatusUpdated", searchingPayload);
-
-      // كمان لروم الطلب (لو الشاشة عاملة joinOrderRoom)
-      io.to(String(order._id)).emit("orderStatusUpdated", searchingPayload);
-    }
-
-    // ===============================
-    // Prepare technician payload (خفيف وعملي)
-    // ===============================
-    const techPayload = {
+    const orderPayload = {
       _id: String(order._id),
-      user: String(userId),
+      user: String(finalUserId),
+      userName: req.body.userName || "عميل",
       serviceName,
       serviceType,
-      location: { lat: location.lat, lng: location.lng },
-      status: "searching",
-      createdAt: order.createdAt || new Date().toISOString(),
+      selectedServices: order.selectedServices,
+      services: order.services,
+      vehicle: order.vehicle,
+      vehicleId: order.vehicleId,
+      location: order.location,
+      customerLocation: order.customerLocation,
+      pickupLocation: order.pickupLocation,
+      address: order.address,
+      notes: order.notes,
+      payment: order.payment,
+      status: order.status,
+      createdAt: order.createdAt,
     };
 
-    // ===============================
-    // 🔥 Send to Online Technicians
-    // ===============================
-    let sentCount = 0;
-
     if (io) {
-      // ✅ Backup مهم جدًا: ابعت على room "technicians"
-      // أي فني online في السيرفر بيتعمله join("technicians")
-      io.to("technicians").emit("order:new", techPayload);
-      console.log(`📡 order:new broadcast → room:technicians (backup)`);
+      io.to(`user:${String(finalUserId)}`).emit("orderStatusUpdated", {
+        orderId: String(order._id),
+        status: "pending",
+        message: "تم إرسال الطلب للمركز",
+      });
 
-      // ✅ كمان ابعت individual sockets (لو map شغالة)
+      io.to(String(order._id)).emit("orderStatusUpdated", {
+        orderId: String(order._id),
+        status: "pending",
+        message: "تم إرسال الطلب للمركز",
+      });
+
+      // ✅ الأهم: إرسال الطلب للداشبورد
+      io.to("centers").emit("order:new", orderPayload);
+
+      console.log("📦 order:new sent to centers:", String(order._id));
+
+      // اختياري: نسيبه للفنيين كمان، لكن المركز هو اللي هيعين
+      io.to("technicians").emit("order:new", orderPayload);
+
       if (onlineTechnicians && onlineTechnicians.size > 0) {
         for (const [techId, socketId] of onlineTechnicians.entries()) {
           if (!socketId) continue;
-          io.to(socketId).emit("order:new", techPayload);
-          sentCount++;
-          console.log(`📡 order:new → tech:${techId} socket:${socketId}`);
+          io.to(socketId).emit("order:new", orderPayload);
+          console.log(`📡 order:new → tech:${techId}`);
         }
       }
     }
 
-    // ===============================
-    // Update UI status to contacting
-    // ===============================
-    const contactingPayload = {
-      orderId: String(order._id),
-      status: "contacting",
-      message:
-        sentCount > 0
-          ? `جاري التواصل مع الفنيين القريبين…`
-          : `لا يوجد فنيين متصلين الآن، جاري المحاولة…`,
-    };
-
-    // خزّن الحالة في الداتابيز (اختياري لكنه مفيد)
-    order.status = "contacting";
-    await order.save();
-
-    if (io) {
-      io.to(`user:${String(userId)}`).emit("orderStatusUpdated", contactingPayload);
-      io.to(String(order._id)).emit("orderStatusUpdated", contactingPayload);
-    }
-
-    console.log(`✅ Order ${order._id} dispatched (sentCount=${sentCount})`);
-
     return res.status(201).json({
       success: true,
-      message: "تم إرسال الطلب بنجاح",
+      message: "تم إرسال الطلب للمركز بنجاح",
       order,
     });
   } catch (error) {
     console.error("❌ createOrder error:", error);
+
     return res.status(500).json({
       success: false,
-      message: "خطأ في إنشاء الطلب",
+      message: error?.message || "خطأ في إنشاء الطلب",
     });
   }
 });

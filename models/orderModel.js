@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 const orderSchema = new mongoose.Schema(
   {
     // =========================
-    // 👤 User
+    // User
     // =========================
     user: {
       type: mongoose.Schema.Types.ObjectId,
@@ -12,28 +12,87 @@ const orderSchema = new mongoose.Schema(
     },
 
     // =========================
-    // 🛠️ Service
+    // Service
     // =========================
     serviceName: {
       type: String,
       required: true,
+      trim: true,
     },
 
     serviceType: {
       type: String,
       required: true,
+      trim: true,
+    },
+
+    selectedServices: {
+      type: [String],
+      default: [],
+    },
+
+    services: {
+      type: [String],
+      default: [],
     },
 
     // =========================
-    // 📍 Location
+    // Vehicle
+    // =========================
+    vehicle: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Vehicle",
+      default: null,
+    },
+
+    vehicleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Vehicle",
+      default: null,
+    },
+
+    // =========================
+    // Location
     // =========================
     location: {
       lat: { type: Number, required: true },
       lng: { type: Number, required: true },
+      address: { type: String, default: "" },
+    },
+
+    customerLocation: {
+      lat: { type: Number, default: null },
+      lng: { type: Number, default: null },
+      address: { type: String, default: "" },
+    },
+
+    pickupLocation: {
+      lat: { type: Number, default: null },
+      lng: { type: Number, default: null },
+      address: { type: String, default: "" },
+    },
+
+    address: {
+      type: String,
+      default: "",
+    },
+
+    notes: {
+      type: String,
+      default: "",
     },
 
     // =========================
-    // 🔧 Technician (snapshot)
+    // Center
+    // =========================
+    center: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Center",
+      default: null,
+    },
+
+    // =========================
+    // Technician snapshot
     // =========================
     technician: {
       techId: {
@@ -50,7 +109,20 @@ const orderSchema = new mongoose.Schema(
     },
 
     // =========================
-    // 💬 Chat
+    // Tracking
+    // =========================
+    tracking: {
+      lastTechnicianLocation: {
+        lat: { type: Number, default: null },
+        lng: { type: Number, default: null },
+        heading: { type: Number, default: null },
+        speed: { type: Number, default: null },
+        updatedAt: { type: Date, default: null },
+      },
+    },
+
+    // =========================
+    // Chat
     // =========================
     chatId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -59,7 +131,7 @@ const orderSchema = new mongoose.Schema(
     },
 
     // =========================
-    // 💰 Price
+    // Price
     // =========================
     price: {
       type: Number,
@@ -67,31 +139,24 @@ const orderSchema = new mongoose.Schema(
     },
 
     // =========================
-    // 📊 Status
+    // Status
     // =========================
     status: {
       type: String,
       enum: [
-        // legacy/basic
         "pending",
         "accepted",
         "on_the_way",
         "arrived",
         "working",
         "completed",
-
-        // ✅ Uber-like flow used in your server/routes
         "searching",
         "contacting",
         "assigned",
         "in_progress",
         "timeout",
-
-        // ✅ unify spelling (prefer "canceled")
         "canceled",
-        "cancelled", // keep for backward compatibility
-
-        // ✅ failure state if you use it
+        "cancelled",
         "failed",
       ],
       default: "pending",
@@ -103,7 +168,7 @@ const orderSchema = new mongoose.Schema(
     },
 
     // =========================
-    // 💳 Payment
+    // Payment
     // =========================
     payment: {
       method: { type: String, default: "cash" },
