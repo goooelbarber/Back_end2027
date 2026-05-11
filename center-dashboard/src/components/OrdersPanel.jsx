@@ -1,16 +1,12 @@
 import {
-  AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Clock3,
-  Compass,
   Eye,
-  Filter,
   MapPin,
   Navigation,
   PhoneCall,
   Search,
-  Timer,
-  User,
   UserCheck,
   Wrench,
   XCircle,
@@ -20,6 +16,7 @@ import {
   assignedTech,
   canAssign,
   customerName,
+  isEmergency,
   orderId,
   orderStatus,
   serviceName,
@@ -29,14 +26,44 @@ import {
 
 import { getCustomerLocation, joinOrderRoom } from "../utils/trackingHelpers";
 
-function statusIcon(status) {
-  if (["completed"].includes(status)) return CheckCircle2;
-  if (["canceled", "cancelled"].includes(status)) return XCircle;
-  if (["assigned", "accepted", "on_the_way", "arrived", "in_progress"].includes(status)) {
-    return Navigation;
+function getStatusData(status, emergency) {
+  if (emergency) {
+    return {
+      label: "بلاغ عاجل",
+      icon: AlertTriangle,
+      className: "danger",
+    };
   }
-  if (["timeout"].includes(status)) return AlertCircle;
-  return Clock3;
+
+  if (status === "completed") {
+    return {
+      label: "مكتمل",
+      icon: CheckCircle2,
+      className: "success",
+    };
+  }
+
+  if (["canceled", "cancelled"].includes(status)) {
+    return {
+      label: "ملغي",
+      icon: XCircle,
+      className: "muted",
+    };
+  }
+
+  if (["assigned", "accepted", "on_the_way", "arrived", "in_progress"].includes(status)) {
+    return {
+      label: statusLabels[status] || "قيد التنفيذ",
+      icon: Navigation,
+      className: "active",
+    };
+  }
+
+  return {
+    label: statusLabels[status] || "في الانتظار",
+    icon: Clock3,
+    className: "waiting",
+  };
 }
 
 function formatTime(value) {
@@ -60,35 +87,52 @@ export default function OrdersPanel({
   focusTracking,
 }) {
   const filters = [
-    ["all", "الكل"],
-    ["waiting", "بانتظار"],
+    ["all", "كل الطلبات"],
+    ["emergency", "بلاغات عاجلة"],
+    ["waiting", "تحتاج تعيين"],
     ["assigned", "تم التعيين"],
     ["on_the_way", "في الطريق"],
-    ["arrived", "وصل"],
-    ["completed", "مكتمل"],
-    ["canceled", "ملغي"],
+    ["completed", "مكتملة"],
+    ["canceled", "ملغية"],
   ];
 
-  return (
-    <div className="panel orders-panel premium-orders">
-      <div className="panel-head orders-head">
-        <div>
-          <div className="section-kicker">
-            <Filter size={16} />
-            <span>Orders Queue</span>
-          </div>
+  const visibleOrders =
+    filter === "emergency"
+      ? filteredOrders.filter((order) => isEmergency(order))
+      : filteredOrders;
 
-          <h2>الطلبات</h2>
-          <p>{filteredOrders.length} طلب ظاهر في قائمة التشغيل</p>
+  const emergencyCount = filteredOrders.filter((order) => isEmergency(order)).length;
+
+  return (
+    <section className="panel orders-panel clean-orders-panel">
+      <div className="clean-orders-head">
+        <div>
+          <span className="clean-section-label">قائمة الطلبات</span>
+
+          <h2>طلبات العملاء</h2>
+
+          <p>
+            اختر طلبًا لعرض موقع العميل والفني على الخريطة، أو لتعيين فني
+            ومتابعة حالة الطلب.
+          </p>
         </div>
 
-        <div className="orders-count-pill">
-          <Timer size={17} />
-          <span>{filteredOrders.length}</span>
+        <div className={emergencyCount > 0 ? "orders-counter danger" : "orders-counter"}>
+          <b>{visibleOrders.length}</b>
+          <span>طلب ظاهر</span>
         </div>
       </div>
 
-      <div className="filters premium-filters">
+      <div className="clean-search-box">
+        <Search size={18} />
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="ابحث باسم العميل، نوع الخدمة، رقم الطلب، أو الفني..."
+        />
+      </div>
+
+      <div className="clean-filters">
         {filters.map(([key, label]) => (
           <button
             key={key}
@@ -101,148 +145,145 @@ export default function OrdersPanel({
         ))}
       </div>
 
-      <label className="premium-search">
-        <Search size={18} />
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="ابحث بالطلب، العميل، الفني، أو الخدمة..."
-        />
-      </label>
-
-      <div className="orders-list premium-orders-list">
-        {filteredOrders.length === 0 ? (
-          <div className="empty-box premium-empty">
-            <div className="empty-icon">
-              <Wrench size={34} />
-            </div>
-            <h3>لا توجد طلبات</h3>
-            <p>أي طلب جديد هيوصل هيظهر هنا لحظيًا.</p>
+      <div className="clean-orders-list">
+        {visibleOrders.length === 0 ? (
+          <div className="empty-box">
+            <Wrench size={34} />
+            <h3>لا توجد طلبات حاليًا</h3>
+            <p>أي طلب جديد سيظهر هنا بشكل مباشر.</p>
           </div>
         ) : (
-          filteredOrders.map((order) => {
+          visibleOrders.map((order) => {
             const id = orderId(order);
-            const st = orderStatus(order);
-            const active = selectedOrderId === id;
+            const status = orderStatus(order);
+            const emergency = isEmergency(order);
             const tech = assignedTech(order);
-            const loc = getCustomerLocation(order);
-            const StatusIcon = statusIcon(st);
+            const location = getCustomerLocation(order);
+            const active = selectedOrderId === id;
+            const statusData = getStatusData(status, emergency);
+            const StatusIcon = statusData.icon;
 
             return (
               <article
                 key={id}
-                className={active ? "order-card premium-order-card selected" : "order-card premium-order-card"}
+                className={[
+                  "clean-order-card",
+                  active ? "selected" : "",
+                  emergency ? "emergency" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
                 onClick={() => {
                   setSelectedOrderId(id);
                   joinOrderRoom(id);
                 }}
               >
-                <div className="order-card-glow" />
-
-                <div className="premium-order-top">
-                  <div className="order-service-icon">
-                    <Wrench size={21} />
+                <div className="clean-order-main">
+                  <div className="clean-order-icon">
+                    {emergency ? (
+                      <AlertTriangle size={22} />
+                    ) : (
+                      <Wrench size={22} />
+                    )}
                   </div>
 
-                  <div className="order-title-area">
-                    <h3>{serviceName(order)}</h3>
+                  <div className="clean-order-content">
+                    <div className="clean-order-top">
+                      <div>
+                        <h3>{serviceName(order)}</h3>
 
-                    <div className="order-customer">
-                      <User size={15} />
-                      <span>{customerName(order)}</span>
+                        <p>
+                          {customerName(order)} · الطلب #{shortId(id)}
+                        </p>
+                      </div>
+
+                      <span className={`clean-status-badge ${statusData.className}`}>
+                        <StatusIcon size={14} />
+                        {statusData.label}
+                      </span>
                     </div>
-                  </div>
 
-                  <span className={`badge premium-badge ${st}`}>
-                    <StatusIcon size={14} />
-                    {statusLabels[st] || st}
-                  </span>
+                    <div className="clean-order-details">
+                      <div>
+                        <Clock3 size={15} />
+                        <span>{formatTime(order.createdAt)}</span>
+                      </div>
+
+                      <div>
+                        <UserCheck size={15} />
+                        <span>{tech ? `الفني: ${shortId(tech)}` : "لم يتم تعيين فني"}</span>
+                      </div>
+
+                      <div>
+                        <MapPin size={15} />
+                        <span>
+                          {location?.lat?.toFixed(5)}, {location?.lng?.toFixed(5)}
+                        </span>
+                      </div>
+
+                      {emergency && (
+                        <div>
+                          <PhoneCall size={15} />
+                          <span>{order?.emergencyContactPhone || "لا يوجد رقم طوارئ"}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {emergency && order?.notes && (
+                      <div className="clean-emergency-note">
+                        <AlertTriangle size={15} />
+                        <span>{order.notes}</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                <div className="order-meta-grid">
-                  <div>
-                    <Compass size={15} />
-                    <span>#{shortId(id)}</span>
-                  </div>
-
-                  <div>
-                    <Clock3 size={15} />
-                    <span>{formatTime(order.createdAt)}</span>
-                  </div>
-                </div>
-
-                <div className="order-info-lines">
-                  <div>
-                    <MapPin size={16} />
-                    <span>
-                      {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
-                    </span>
-                  </div>
-
-                  <div>
-                    <UserCheck size={16} />
-                    <span>{tech ? shortId(tech) : "لم يتم تعيين فني"}</span>
-                  </div>
-                </div>
-
-                <div className="premium-actions-row">
+                <div className="clean-order-actions">
                   <button
-                    className="assign-btn"
+                    className={emergency ? "assign-btn emergency" : "assign-btn"}
                     disabled={assigningId === id || !canAssign(order)}
-                    onClick={(e) => {
-                      e.stopPropagation();
+                    onClick={(event) => {
+                      event.stopPropagation();
                       assignTechnician(order);
                     }}
                   >
                     <UserCheck size={17} />
-                    <span>
-                      {assigningId === id
-                        ? "جاري التعيين..."
-                        : st === "assigned"
-                        ? "تغيير الفني"
-                        : "تعيين فني"}
-                    </span>
+                    {assigningId === id
+                      ? "جاري التعيين"
+                      : emergency
+                      ? "استلام البلاغ"
+                      : status === "assigned"
+                      ? "تغيير الفني"
+                      : "تعيين فني"}
                   </button>
 
                   <button
-                    className="secondary action-icon-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
+                    className="secondary"
+                    onClick={(event) => {
+                      event.stopPropagation();
                       sendOrderOnTheWay(order);
                     }}
                   >
                     <Navigation size={17} />
-                    <span>بدء الطريق</span>
+                    في الطريق
                   </button>
 
                   <button
-                    className="secondary action-icon-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
+                    className="secondary"
+                    onClick={(event) => {
+                      event.stopPropagation();
                       focusTracking(order);
                     }}
                   >
                     <Eye size={17} />
-                    <span>متابعة</span>
+                    متابعة
                   </button>
-                </div>
-
-                <div className="order-quick-actions">
-                  <span>
-                    <PhoneCall size={14} />
-                    اتصال
-                  </span>
-
-                  <span>
-                    <MapPin size={14} />
-                    فتح الموقع
-                  </span>
                 </div>
               </article>
             );
           })
         )}
       </div>
-    </div>
+    </section>
   );
 }

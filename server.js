@@ -32,6 +32,7 @@ import aiRoutes from "./routes/aiRoutes.js";
 import { attachSupportChatSocket } from "./socket/supportChatSocket.js";
 import Order from "./models/orderModel.js";
 import Center from "./models/centerModel.js";
+import Accident from "./models/accidentModel.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,6 +70,9 @@ app.use(
 app.use(express.json({ limit: BODY_LIMIT }));
 app.use(express.urlencoded({ extended: true, limit: BODY_LIMIT }));
 
+// Serve uploaded accident images/audio
+app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+
 function isOriginAllowed(origin) {
   if (!origin) return true;
   if (!IS_PROD) return true;
@@ -85,31 +89,197 @@ function getId(value) {
   return String(value?._id || value);
 }
 
+function isValidObjectId(id) {
+  return id && mongoose.Types.ObjectId.isValid(String(id));
+}
+
+function isAnyId(id) {
+  return id !== null && id !== undefined && String(id).trim().length >= 2;
+}
+
 function getOrderUserId(order) {
-  return getId(order?.user);
+  return getId(order?.user || order?.customer || order?.customerId);
 }
 
 function getOrderTechnicianId(order) {
-  return getId(order?.technician?.techId || order?.technician);
+  return getId(
+    order?.technician?.techId ||
+      order?.technician?.id ||
+      order?.technician?._id ||
+      order?.technicianId ||
+      order?.technician
+  );
 }
 
-function isValidObjectId(id) {
-  return mongoose.Types.ObjectId.isValid(String(id));
+function getOrderRooms(orderId) {
+  const id = String(orderId || "").trim();
+  return id ? [id, `order:${id}`, `accident:${id}`] : [];
+}
+
+function emitToOrder(orderId, event, payload) {
+  for (const room of getOrderRooms(orderId)) {
+    io.to(room).emit(event, payload);
+  }
+}
+
+function joinOrderRooms(socket, orderId) {
+  for (const room of getOrderRooms(orderId)) {
+    socket.join(room);
+  }
+}
+
+function leaveOrderRooms(socket, orderId) {
+  for (const room of getOrderRooms(orderId)) {
+    socket.leave(room);
+  }
 }
 
 function isTerminalOrderStatus(status) {
-  return ["completed", "canceled"].includes(String(status || ""));
+  return ["arrived", "completed", "canceled", "cancelled"].includes(
+    String(status || "")
+  );
 }
 
 function isTimeoutProtectedStatus(status) {
   return [
     "assigned",
     "accepted",
+    "on_the_way",
+    "arrived",
     "in_progress",
     "completed",
     "canceled",
+    "cancelled",
     "timeout",
   ].includes(String(status || ""));
+}
+
+function toNumber(v) {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseLocationPayload(data = {}) {
+  const location = data.location || {};
+  const coords = data.coords || {};
+
+  const orderId = String(
+    data.orderId ||
+      data.order_id ||
+      data.requestId ||
+      data.request_id ||
+      data.bookingId ||
+      data.booking_id ||
+      data.accidentId ||
+      data.accident_id ||
+      ""
+  ).trim();
+
+  const technicianId = String(
+    data.technicianId ||
+      data.technician_id ||
+      data.techId ||
+      data.tech_id ||
+      data.technician?.techId ||
+      data.technician?.id ||
+      data.technician ||
+      ""
+  ).trim();
+
+  const lat = toNumber(
+    data.lat ??
+      data.latitude ??
+      location.lat ??
+      location.latitude ??
+      coords.lat ??
+      coords.latitude
+  );
+
+  const lng = toNumber(
+    data.lng ??
+      data.longitude ??
+      location.lng ??
+      location.longitude ??
+      coords.lng ??
+      coords.longitude
+  );
+
+  const bearing = toNumber(
+    data.bearing ?? data.heading ?? location.bearing ?? location.heading
+  );
+
+  const speed = toNumber(data.speed ?? location.speed);
+
+  return { orderId, technicianId, lat, lng, bearing, speed };
+}
+
+function accidentToOrderLike(accident) {
+  const payload = normalizeDoc(accident);
+  if (!payload) return null;
+
+  return {
+    ...payload,
+    _id: getId(payload._id),
+    id: getId(payload._id),
+    orderId: getId(payload._id),
+    type: payload.type || "emergency",
+    priority: payload.priority || "high",
+    serviceType: payload.serviceType || "accident",
+    serviceName: payload.serviceName || "accident",
+    status: payload.status || "pending",
+    customerName:
+      payload.customerName || payload.emergencyContactName || "بلاغ طوارئ",
+    customerLocation: {
+      lat: payload.lat,
+      lng: payload.lng,
+      address: payload.address,
+    },
+    location: {
+      lat: payload.lat,
+      lng: payload.lng,
+      address: payload.address,
+    },
+    pickupLocation: {
+      lat: payload.lat,
+      lng: payload.lng,
+      address: payload.address,
+    },
+  };
+}
+
+function emitAccidentUpdated(accident, options = {}) {
+  const payload = accidentToOrderLike(accident);
+  if (!payload) return;
+
+  const accidentId = getId(payload._id);
+  const technicianId = getOrderTechnicianId(payload);
+
+  const statusPayload = {
+    orderId: accidentId,
+    accidentId,
+    status: payload.status,
+    technicianId: technicianId || undefined,
+    message: options.message || "تم تحديث بلاغ الحادث",
+    at: Date.now(),
+  };
+
+  io.to("centers").emit("order:updated", payload);
+  io.to("centers").emit("accident:updated", payload);
+  io.to("centers").emit("orderStatusUpdated", statusPayload);
+
+  if (accidentId) {
+    emitToOrder(accidentId, "order:updated", payload);
+    emitToOrder(accidentId, "accident:updated", payload);
+    emitToOrder(accidentId, "orderStatusUpdated", statusPayload);
+    emitToOrder(accidentId, "order:status", statusPayload);
+  }
+
+  if (technicianId) {
+    io.to(`technician:${technicianId}`).emit("order:assigned", payload);
+    io.to(`technician:${technicianId}`).emit("order:updated", payload);
+    io.to(`technician:${technicianId}`).emit("accident:assigned", payload);
+  }
 }
 
 function emitOrderUpdated(order, options = {}) {
@@ -119,32 +289,33 @@ function emitOrderUpdated(order, options = {}) {
   const orderId = getId(payload._id);
   const userId = getOrderUserId(payload);
   const technicianId = getOrderTechnicianId(payload);
-  const message = options.message || "تم تحديث الطلب";
+
+  const statusPayload = {
+    orderId,
+    status: payload.status,
+    technicianId: technicianId || undefined,
+    message: options.message || "تم تحديث الطلب",
+    at: Date.now(),
+  };
 
   io.to("centers").emit("order:updated", payload);
+  io.to("centers").emit("orderStatusUpdated", statusPayload);
 
   if (orderId) {
-    io.to(orderId).emit("order:updated", payload);
-    io.to(orderId).emit("orderStatusUpdated", {
-      orderId,
-      status: payload.status,
-      technicianId: technicianId || undefined,
-      message,
-    });
+    emitToOrder(orderId, "order:updated", payload);
+    emitToOrder(orderId, "orderStatusUpdated", statusPayload);
+    emitToOrder(orderId, "order:status", statusPayload);
   }
 
   if (userId) {
     io.to(`user:${userId}`).emit("order:updated", payload);
-    io.to(`user:${userId}`).emit("orderStatusUpdated", {
-      orderId,
-      status: payload.status,
-      technicianId: technicianId || undefined,
-      message,
-    });
+    io.to(`user:${userId}`).emit("orderStatusUpdated", statusPayload);
+    io.to(`user:${userId}`).emit("order:status", statusPayload);
   }
 
   if (technicianId) {
     io.to(`technician:${technicianId}`).emit("order:assigned", payload);
+    io.to(`technician:${technicianId}`).emit("order:updated", payload);
   }
 }
 
@@ -168,38 +339,12 @@ app.use(
 
 app.use((req, res, next) => {
   if (req.method === "OPTIONS") return res.sendStatus(204);
-  return next();
+  next();
 });
 
 if (!IS_PROD) {
   console.log("GOOGLE WEB KEY LOADED:", !!process.env.GOOGLE_MAPS_API_KEY);
   console.log("GOOGLE SERVER KEY LOADED:", !!process.env.GOOGLE_SERVER_MAPS_KEY);
-
-  app.use((req, res, next) => {
-    const startedAt = Date.now();
-
-    console.log(
-      "➡️",
-      req.method,
-      req.originalUrl,
-      "| origin:",
-      req.headers.origin || "N/A"
-    );
-
-    res.on("finish", () => {
-      console.log(
-        "⬅️",
-        req.method,
-        req.originalUrl,
-        "| status:",
-        res.statusCode,
-        "|",
-        `${Date.now() - startedAt}ms`
-      );
-    });
-
-    next();
-  });
 }
 
 export const io = new Server(server, {
@@ -214,7 +359,7 @@ export const io = new Server(server, {
   },
   transports: ["websocket", "polling"],
   allowEIO3: true,
-  pingTimeout: 20000,
+  pingTimeout: 30000,
   pingInterval: 25000,
 });
 
@@ -232,7 +377,6 @@ function clearOrderTimeout(orderId) {
 
 function scheduleOrderTimeout(orderId, userId) {
   if (!orderId) return;
-
   clearOrderTimeout(orderId);
 
   const timer = setTimeout(async () => {
@@ -242,11 +386,7 @@ function scheduleOrderTimeout(orderId, userId) {
       const order = await Order.findById(orderId);
       if (!order) return;
 
-      const status = String(order.status || "");
-
-      if (isTimeoutProtectedStatus(status)) {
-        return;
-      }
+      if (isTimeoutProtectedStatus(order.status)) return;
 
       order.status = "timeout";
       await order.save();
@@ -255,9 +395,11 @@ function scheduleOrderTimeout(orderId, userId) {
         orderId: String(orderId),
         status: "timeout",
         message: "لم يتم العثور على فني الآن",
+        at: Date.now(),
       };
 
-      io.to(String(orderId)).emit("orderStatusUpdated", payload);
+      emitToOrder(orderId, "orderStatusUpdated", payload);
+      emitToOrder(orderId, "order:timeout", payload);
       io.to("centers").emit("order:updated", normalizeDoc(order));
 
       if (userId) {
@@ -305,22 +447,6 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-app.get("/api/debug/network", (req, res) => {
-  const localIP = getBestLocalIP();
-
-  res.json({
-    ok: true,
-    host: HOST,
-    port: PORT,
-    localIP,
-    allIPs: getAllLocalIPv4(),
-    urlFromSameWifi: `http://${localIP}:${PORT}`,
-    healthUrl: `http://${localIP}:${PORT}/api/health`,
-    socketUrl: `http://${localIP}:${PORT}`,
-    note: "لو بتجرب من Android Emulator استخدم 10.0.2.2 بدل localhost",
-  });
-});
-
 app.get("/api/debug/socket", (req, res) => {
   res.json({
     ok: true,
@@ -332,15 +458,11 @@ app.get("/api/debug/socket", (req, res) => {
 });
 
 function dbReadyGuard(req, res, next) {
-  const openPaths = new Set([
-    "/",
-    "/api/health",
-    "/api/debug/network",
-    "/api/debug/socket",
-  ]);
+  const openPaths = new Set(["/", "/api/health", "/api/debug/socket"]);
 
   if (!IS_PROD) {
     openPaths.add("/api/test/fake-order");
+    openPaths.add("/api/test/fake-accident");
   }
 
   if (openPaths.has(req.path) || req.path.startsWith(SOCKET_PATH)) {
@@ -355,7 +477,7 @@ function dbReadyGuard(req, res, next) {
     });
   }
 
-  return next();
+  next();
 }
 
 app.use(dbReadyGuard);
@@ -373,6 +495,24 @@ app.use((req, res, next) => {
       io.to("centers").emit("order:new", payload);
     }
   };
+
+  req.emitAccidentToCenters = (accident, centerId = null) => {
+    const payload = accidentToOrderLike(accident);
+    if (!payload) return;
+
+    if (centerId) {
+      io.to(`center:${String(centerId)}`).emit("order:new", payload);
+      io.to(`center:${String(centerId)}`).emit("accident:new", payload);
+    } else {
+      io.to("centers").emit("order:new", payload);
+      io.to("centers").emit("accident:new", payload);
+    }
+
+    console.log(`🚨 Emergency accident sent to centers: ${payload._id}`);
+  };
+
+  req.emitAccidentUpdated = emitAccidentUpdated;
+  req.emitOrderUpdated = emitOrderUpdated;
 
   next();
 });
@@ -398,10 +538,9 @@ app.use("/api/orders", (req, res, next) => {
       if (isCreateOrderRequest && res.statusCode === 201 && body?.order?._id) {
         const orderId = String(body.order._id);
         const userId = getOrderUserId(body.order);
+        const centerId = getId(body.order.center);
 
         scheduleOrderTimeout(orderId, userId);
-
-        const centerId = getId(body.order.center);
 
         if (centerId) {
           io.to(`center:${centerId}`).emit("order:new", body.order);
@@ -441,21 +580,45 @@ if (!IS_PROD) {
       chatId: "CHAT_TEST_123",
       status: "pending",
       createdAt: new Date().toISOString(),
-      customerLocation: {
-        lat: 30.0444,
-        lng: 31.2357,
-      },
+      customerLocation: { lat: 30.0444, lng: 31.2357 },
     };
 
     io.to("centers").emit("order:new", fakeOrder);
-
     console.log("🧪 Fake order emitted to centers:", fakeOrder);
 
-    return res.json({
-      ok: true,
-      sentTo: "centers",
-      order: fakeOrder,
-    });
+    res.json({ ok: true, sentTo: "centers", order: fakeOrder });
+  });
+
+  app.post("/api/test/fake-accident", (req, res) => {
+    const fakeAccident = {
+      _id: `ACCIDENT_TEST_${Date.now()}`,
+      id: `ACCIDENT_TEST_${Date.now()}`,
+      orderId: `ACCIDENT_TEST_${Date.now()}`,
+      type: "emergency",
+      priority: "high",
+      serviceType: "accident",
+      serviceName: "accident",
+      status: "pending",
+      createdAt: new Date().toISOString(),
+      lat: 30.0444,
+      lng: 31.2357,
+      address: "موقع حادث تجربة - القاهرة",
+      notes: "بلاغ تجربة: حادث على الطريق ويحتاج تدخل سريع.",
+      emergencyContactName: "أحمد",
+      emergencyContactPhone: "01000000000",
+      imageUrls: [],
+      audioUrl: "",
+      customerName: "بلاغ طوارئ",
+      customerLocation: { lat: 30.0444, lng: 31.2357 },
+      location: { lat: 30.0444, lng: 31.2357 },
+      pickupLocation: { lat: 30.0444, lng: 31.2357 },
+    };
+
+    io.to("centers").emit("order:new", fakeAccident);
+    io.to("centers").emit("accident:new", fakeAccident);
+    console.log("🧪 Fake accident emitted to centers:", fakeAccident);
+
+    res.json({ ok: true, sentTo: "centers", accident: fakeAccident });
   });
 }
 
@@ -464,103 +627,157 @@ io.on("connection", (socket) => {
 
   try {
     attachSupportChatSocket(io, socket);
-    console.log("💬 Support chat attached:", socket.id);
   } catch (error) {
     console.warn("⚠️ supportChat attach error:", error?.message || error);
   }
 
-  socket.on("user:online", (payload = {}) => {
-    const { userId } = payload;
-    if (!userId) return;
+  socket.on("user:join", ({ userId } = {}) => {
+    if (!isAnyId(userId)) return;
+    socket.join(`user:${String(userId).trim()}`);
+  });
 
-    socket.join(`user:${String(userId)}`);
+  socket.on("user:online", ({ userId } = {}) => {
+    if (!isAnyId(userId)) return;
+
+    const id = String(userId).trim();
+    socket.join(`user:${id}`);
 
     socket.emit("user:online:ok", {
-      userId: String(userId),
+      userId: id,
       socketId: socket.id,
     });
 
-    console.log(`👤 user online: ${userId} -> ${socket.id}`);
+    console.log(`👤 user online: ${id} -> ${socket.id}`);
   });
 
-  socket.on("center:online", (payload = {}) => {
-    const { centerId } = payload;
-    if (!centerId) return;
+  socket.on("center:join", ({ centerId } = {}) => {
+    if (!isAnyId(centerId)) return;
 
-    const cId = String(centerId);
+    const id = String(centerId).trim();
 
-    onlineCenters.set(cId, socket.id);
-
+    onlineCenters.set(id, socket.id);
     socket.join("centers");
-    socket.join(`center:${cId}`);
+    socket.join(`center:${id}`);
 
     socket.emit("center:online:ok", {
-      centerId: cId,
+      centerId: id,
       socketId: socket.id,
       onlineCenters: onlineCenters.size,
     });
 
-    console.log(`🏢 center online: ${cId} -> ${socket.id}`);
+    console.log(`🏢 center joined: ${id} -> ${socket.id}`);
   });
 
-  socket.on("technician:online", (payload = {}) => {
-    const { technicianId } = payload;
-    if (!technicianId) return;
+  socket.on("center:online", ({ centerId } = {}) => {
+    if (!isAnyId(centerId)) return;
 
-    const techId = String(technicianId);
+    const id = String(centerId).trim();
 
-    onlineTechnicians.set(techId, socket.id);
+    onlineCenters.set(id, socket.id);
+    socket.join("centers");
+    socket.join(`center:${id}`);
 
+    socket.emit("center:online:ok", {
+      centerId: id,
+      socketId: socket.id,
+      onlineCenters: onlineCenters.size,
+    });
+
+    console.log(`🏢 center online: ${id} -> ${socket.id}`);
+  });
+
+  socket.on("technician:join", ({ technicianId } = {}) => {
+    if (!isAnyId(technicianId)) return;
+
+    const id = String(technicianId).trim();
+
+    onlineTechnicians.set(id, socket.id);
     socket.join("technicians");
-    socket.join(`technician:${techId}`);
+    socket.join(`technician:${id}`);
 
     socket.emit("technician:online:ok", {
-      technicianId: techId,
+      technicianId: id,
       socketId: socket.id,
       onlineCount: onlineTechnicians.size,
     });
 
-    console.log(`🛠️ technician online: ${techId} -> ${socket.id}`);
+    console.log(`🛠️ technician joined: ${id} -> ${socket.id}`);
   });
 
-  socket.on("joinOrderRoom", (payload = {}) => {
+  socket.on("technician:online", ({ technicianId } = {}) => {
+    if (!isAnyId(technicianId)) return;
+
+    const id = String(technicianId).trim();
+
+    onlineTechnicians.set(id, socket.id);
+    socket.join("technicians");
+    socket.join(`technician:${id}`);
+
+    socket.emit("technician:online:ok", {
+      technicianId: id,
+      socketId: socket.id,
+      onlineCount: onlineTechnicians.size,
+    });
+
+    console.log(`🛠️ technician online: ${id} -> ${socket.id}`);
+  });
+
+  const joinOrder = (payload = {}) => {
     const orderId =
-      typeof payload === "string" ? payload : payload?.orderId || payload?._id;
+      typeof payload === "string"
+        ? payload
+        : payload?.orderId || payload?._id || payload?.accidentId;
 
-    if (!orderId) return;
+    if (!isAnyId(orderId)) return;
 
-    socket.join(String(orderId));
+    const id = String(orderId).trim();
+    joinOrderRooms(socket, id);
 
     socket.emit("joinOrderRoom:ok", {
-      orderId: String(orderId),
+      orderId: id,
+      accidentId: id,
       socketId: socket.id,
     });
 
-    console.log(`📦 joined order room: ${String(orderId)} -> ${socket.id}`);
-  });
+    console.log(`📦 joined order/accident room: ${id} -> ${socket.id}`);
+  };
 
-  socket.on("leaveOrderRoom", (payload = {}) => {
+  const leaveOrder = (payload = {}) => {
     const orderId =
-      typeof payload === "string" ? payload : payload?.orderId || payload?._id;
+      typeof payload === "string"
+        ? payload
+        : payload?.orderId || payload?._id || payload?.accidentId;
 
-    if (!orderId) return;
+    if (!isAnyId(orderId)) return;
 
-    socket.leave(String(orderId));
+    const id = String(orderId).trim();
+    leaveOrderRooms(socket, id);
 
     socket.emit("leaveOrderRoom:ok", {
-      orderId: String(orderId),
+      orderId: id,
+      accidentId: id,
       socketId: socket.id,
     });
 
-    console.log(`📦 left order room: ${String(orderId)} -> ${socket.id}`);
-  });
+    console.log(`📦 left order/accident room: ${id} -> ${socket.id}`);
+  };
+
+  socket.on("joinOrderRoom", joinOrder);
+  socket.on("order:join", joinOrder);
+  socket.on("join_order", joinOrder);
+  socket.on("accident:join", joinOrder);
+
+  socket.on("leaveOrderRoom", leaveOrder);
+  socket.on("order:leave", leaveOrder);
+  socket.on("leave_order", leaveOrder);
+  socket.on("accident:leave", leaveOrder);
 
   socket.on("center:assign-technician", async (payload = {}) => {
-    const orderId = getId(payload.orderId);
+    const orderId = getId(payload.orderId || payload.accidentId);
     const technicianId = getId(payload.technicianId);
     const centerId = getId(payload.centerId);
 
-    if (!orderId || !technicianId) {
+    if (!isAnyId(orderId) || !isAnyId(technicianId)) {
       socket.emit("center:assign-technician:failed", {
         orderId: orderId || null,
         reason: "orderId and technicianId are required",
@@ -579,31 +796,71 @@ io.on("connection", (socket) => {
         createdAt: new Date().toISOString(),
         acceptedAt: new Date().toISOString(),
         center: centerId || "center1",
-        technician: {
-          techId: String(technicianId),
-        },
-        customerLocation: {
-          lat: 30.0444,
-          lng: 31.2357,
-        },
+        technician: { techId: String(technicianId) },
+        customerLocation: { lat: 30.0444, lng: 31.2357 },
       };
 
       socket.emit("center:assign-technician:ok", fakeUpdatedOrder);
       io.to("centers").emit("order:updated", fakeUpdatedOrder);
-
       io.to(`technician:${String(technicianId)}`).emit(
         "order:assigned",
         fakeUpdatedOrder
       );
 
-      io.to(String(orderId)).emit("orderStatusUpdated", {
+      emitToOrder(orderId, "orderStatusUpdated", {
         orderId: String(orderId),
         status: "assigned",
         technicianId: String(technicianId),
         message: "تم تعيين فني تجربة",
+        at: Date.now(),
       });
 
       console.log(`🧪 Fake order ${orderId} assigned to ${technicianId}`);
+      return;
+    }
+
+    if (String(orderId).startsWith("ACCIDENT_TEST_")) {
+      const fakeUpdatedAccident = {
+        _id: String(orderId),
+        id: String(orderId),
+        orderId: String(orderId),
+        type: "emergency",
+        priority: "high",
+        serviceType: "accident",
+        status: "assigned",
+        createdAt: new Date().toISOString(),
+        acceptedAt: new Date().toISOString(),
+        center: centerId || "center1",
+        technician: { techId: String(technicianId) },
+        customerName: "بلاغ طوارئ",
+        emergencyContactName: "أحمد",
+        emergencyContactPhone: "01000000000",
+        notes: "بلاغ تجربة: حادث على الطريق ويحتاج تدخل سريع.",
+        lat: 30.0444,
+        lng: 31.2357,
+        customerLocation: { lat: 30.0444, lng: 31.2357 },
+        location: { lat: 30.0444, lng: 31.2357 },
+        pickupLocation: { lat: 30.0444, lng: 31.2357 },
+      };
+
+      socket.emit("center:assign-technician:ok", fakeUpdatedAccident);
+      io.to("centers").emit("order:updated", fakeUpdatedAccident);
+      io.to("centers").emit("accident:updated", fakeUpdatedAccident);
+      io.to(`technician:${String(technicianId)}`).emit(
+        "accident:assigned",
+        fakeUpdatedAccident
+      );
+
+      emitToOrder(orderId, "orderStatusUpdated", {
+        orderId: String(orderId),
+        accidentId: String(orderId),
+        status: "assigned",
+        technicianId: String(technicianId),
+        message: "تم تعيين فني لبلاغ تجربة",
+        at: Date.now(),
+      });
+
+      console.log(`🧪 Fake accident ${orderId} assigned to ${technicianId}`);
       return;
     }
 
@@ -626,65 +883,105 @@ io.on("connection", (socket) => {
 
       const currentOrder = await Order.findById(orderId);
 
-      if (!currentOrder) {
+      if (currentOrder) {
+        if (isTerminalOrderStatus(currentOrder.status)) {
+          socket.emit("center:assign-technician:failed", {
+            orderId: String(orderId),
+            reason: "لا يمكن تعيين فني لطلب مكتمل أو ملغي",
+          });
+          return;
+        }
+
+        const updatePayload = {
+          status: "assigned",
+          acceptedAt: currentOrder.acceptedAt || new Date(),
+          ...(centerId && isValidObjectId(centerId)
+            ? { center: String(centerId) }
+            : {}),
+          ...(isValidObjectId(technicianId)
+            ? { "technician.techId": String(technicianId) }
+            : { "technician.techName": String(technicianId) }),
+        };
+
+        const updated = await Order.findByIdAndUpdate(
+          orderId,
+          { $set: updatePayload },
+          { new: true }
+        );
+
+        if (!updated) {
+          socket.emit("center:assign-technician:failed", {
+            orderId: String(orderId),
+            reason: "Failed to update order",
+          });
+          return;
+        }
+
+        clearOrderTimeout(orderId);
+
+        const order = normalizeDoc(updated);
+
+        socket.emit("center:assign-technician:ok", order);
+        emitOrderUpdated(order, { message: "تم تعيين فني من المركز" });
+
+        console.log(
+          `🏢 Center assigned/changed order ${orderId} to technician ${technicianId}`
+        );
+        return;
+      }
+
+      const currentAccident = await Accident.findById(orderId);
+
+      if (!currentAccident) {
         socket.emit("center:assign-technician:failed", {
           orderId: String(orderId),
-          reason: "Order not found",
+          reason: "Order or accident not found",
         });
         return;
       }
 
-      const currentStatus = String(currentOrder.status || "");
-
-      if (isTerminalOrderStatus(currentStatus)) {
+      if (isTerminalOrderStatus(currentAccident.status)) {
         socket.emit("center:assign-technician:failed", {
           orderId: String(orderId),
-          reason: "لا يمكن تعيين فني لطلب مكتمل أو ملغي",
+          reason: "لا يمكن تعيين فني لبلاغ منتهي أو ملغي",
         });
         return;
       }
 
-      const updatePayload = {
+      const accidentUpdatePayload = {
         status: "assigned",
-        acceptedAt: currentOrder.acceptedAt || new Date(),
-
+        assignedAt: currentAccident.assignedAt || new Date(),
         ...(centerId && isValidObjectId(centerId)
-          ? { center: String(centerId) }
+          ? { assignedCenter: String(centerId) }
           : {}),
-
         ...(isValidObjectId(technicianId)
-          ? { "technician.techId": String(technicianId) }
-          : { "technician.techName": String(technicianId) }),
+          ? { assignedTechnician: String(technicianId) }
+          : { assignedTechnicianName: String(technicianId) }),
       };
 
-      const updated = await Order.findByIdAndUpdate(
+      const updatedAccident = await Accident.findByIdAndUpdate(
         orderId,
-        { $set: updatePayload },
+        { $set: accidentUpdatePayload },
         { new: true }
       );
 
-      if (!updated) {
+      if (!updatedAccident) {
         socket.emit("center:assign-technician:failed", {
           orderId: String(orderId),
-          reason: "Failed to update order",
+          reason: "Failed to update accident",
         });
         return;
       }
 
-      clearOrderTimeout(orderId);
+      const accidentOrderLike = accidentToOrderLike(updatedAccident);
 
-      const order = normalizeDoc(updated);
-
-      const message =
-        currentStatus === "assigned"
-          ? "تم تغيير الفني بواسطة المركز"
-          : "تم تعيين فني من المركز";
-
-      socket.emit("center:assign-technician:ok", order);
-      emitOrderUpdated(order, { message });
+      socket.emit("center:assign-technician:ok", accidentOrderLike);
+      emitAccidentUpdated(updatedAccident, {
+        message: "تم تعيين فني لبلاغ الحادث",
+      });
 
       console.log(
-        `🏢 Center assigned/changed order ${orderId} to technician ${technicianId}`
+        `🚨 Center assigned accident ${orderId} to technician ${technicianId}`
       );
     } catch (error) {
       console.error("❌ center:assign-technician:", error?.message || error);
@@ -696,47 +993,57 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("technician:location:update", async (payload = {}) => {
+  async function handleTechnicianLocation(payload = {}) {
     try {
-      const technicianId = payload.technicianId
-        ? String(payload.technicianId)
-        : null;
+      const parsed = parseLocationPayload(payload);
+      const { orderId, technicianId, lat, lng, bearing, speed } = parsed;
 
-      const orderId = payload.orderId ? String(payload.orderId) : null;
-
-      const rawLoc = payload.location || {};
-      const lat = Number(rawLoc.lat ?? payload.lat);
-      const lng = Number(rawLoc.lng ?? payload.lng);
-
-      const heading =
-        rawLoc.heading != null
-          ? Number(rawLoc.heading)
-          : payload.heading != null
-            ? Number(payload.heading)
-            : null;
-
-      const speed =
-        rawLoc.speed != null
-          ? Number(rawLoc.speed)
-          : payload.speed != null
-            ? Number(payload.speed)
-            : null;
-
-      if (!technicianId || !orderId) return;
+      if (!isAnyId(orderId) || !isAnyId(technicianId)) return;
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+      if (isValidObjectId(orderId) && mongoose.connection?.readyState === 1) {
+        const order = await Order.findById(orderId).select("status").lean();
+        const accident = !order
+          ? await Accident.findById(orderId).select("status").lean()
+          : null;
+
+        const currentStatus = order?.status || accident?.status;
+
+        if (isTerminalOrderStatus(currentStatus)) {
+          socket.emit("technician:location:ack", {
+            ok: false,
+            orderId,
+            technicianId,
+            reason: "tracking_finished",
+            status: currentStatus,
+            ts: new Date().toISOString(),
+          });
+          return;
+        }
+      }
 
       const locationPayload = {
         orderId,
+        accidentId: orderId,
         technicianId,
+        lat,
+        lng,
+        latitude: lat,
+        longitude: lng,
+        bearing: bearing ?? null,
+        heading: bearing ?? null,
+        speed: speed ?? null,
         location: {
           lat,
           lng,
-          ...(heading != null && Number.isFinite(heading) ? { heading } : {}),
-          ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
+          latitude: lat,
+          longitude: lng,
+          bearing: bearing ?? null,
+          heading: bearing ?? null,
+          speed: speed ?? null,
         },
-        ...(heading != null && Number.isFinite(heading) ? { heading } : {}),
-        ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
-        ts: payload.ts || new Date().toISOString(),
+        ts: new Date().toISOString(),
+        at: Date.now(),
       };
 
       socket.emit("technician:location:ack", {
@@ -746,200 +1053,360 @@ io.on("connection", (socket) => {
         ts: new Date().toISOString(),
       });
 
-      socket.to(orderId).emit("technicianLocationUpdate", locationPayload);
-      socket.to(orderId).emit("technician:location:updated", locationPayload);
-      io.to("centers").emit("technicianLocationUpdate", locationPayload);
+      const events = [
+        "order:location:update",
+        "order:technician:location",
+        "technicianLocationUpdate",
+        "technician:location:update",
+        "technician:location:updated",
+        "technician_location",
+        "technicianLocation",
+      ];
 
-      if (
-        mongoose.connection?.readyState === 1 &&
-        mongoose.Types.ObjectId.isValid(orderId)
-      ) {
-        await Order.findByIdAndUpdate(
-          orderId,
-          {
-            $set: {
-              "tracking.lastTechnicianLocation": {
-                lat,
-                lng,
-                ...(heading != null && Number.isFinite(heading)
-                  ? { heading }
-                  : {}),
-                ...(speed != null && Number.isFinite(speed) ? { speed } : {}),
-                updatedAt: new Date(),
-              },
+      for (const event of events) {
+        emitToOrder(orderId, event, locationPayload);
+        io.to("centers").emit(event, locationPayload);
+      }
+
+      if (isValidObjectId(orderId) && mongoose.connection?.readyState === 1) {
+        const update = {
+          $set: {
+            "tracking.lastTechnicianLocation": {
+              lat,
+              lng,
+              ...(bearing != null ? { heading: bearing } : {}),
+              ...(speed != null ? { speed } : {}),
+              updatedAt: new Date(),
             },
           },
-          { new: false }
-        );
+        };
+
+        const updatedOrder = await Order.findByIdAndUpdate(orderId, update, {
+          new: false,
+        }).catch(() => null);
+
+        if (!updatedOrder) {
+          await Accident.findByIdAndUpdate(orderId, update, {
+            new: false,
+          }).catch(() => null);
+        }
       }
 
       console.log(
-        `📍 technician live location -> order ${orderId} | tech ${technicianId} | ${lat}, ${lng}`
+        `📍 technician live location -> order/accident ${orderId} | tech ${technicianId} | ${lat}, ${lng}`
       );
     } catch (error) {
-      console.error("❌ technician:location:update:", error?.message || error);
+      console.error("❌ technician location:", error?.message || error);
     }
-  });
+  }
 
-  socket.on("order:cancel", async (payload = {}) => {
-    const { orderId, userId } = payload;
-    if (!orderId) return;
+  socket.on("technician:location:update", handleTechnicianLocation);
+  socket.on("order:technician:location", handleTechnicianLocation);
+  socket.on("technicianLocationUpdate", handleTechnicianLocation);
+  socket.on("technician:location:updated", handleTechnicianLocation);
+  socket.on("technician_location", handleTechnicianLocation);
+  socket.on("technicianLocation", handleTechnicianLocation);
+
+  socket.on("order:on_the_way", async ({ orderId, accidentId, technicianId } = {}) => {
+    const id = orderId || accidentId;
+    if (!isValidObjectId(id) || !isAnyId(technicianId)) return;
 
     try {
-      if (mongoose.connection?.readyState !== 1) {
-        socket.emit("order:cancel:failed", {
-          orderId,
-          reason: "Database not connected",
-        });
-        return;
-      }
-
-      if (!mongoose.Types.ObjectId.isValid(String(orderId))) {
-        socket.emit("order:cancel:failed", {
-          orderId,
-          reason: "Invalid order id",
-        });
-        return;
-      }
-
-      const order = await Order.findById(orderId);
-
-      if (!order) {
-        socket.emit("order:cancel:failed", {
-          orderId,
-          reason: "Order not found",
-        });
-        return;
-      }
-
-      const status = String(order.status || "");
-
-      if (
-        ["assigned", "accepted", "in_progress", "completed"].includes(status)
-      ) {
-        socket.emit("order:cancel:failed", {
-          orderId,
-          reason: "Order cannot be canceled in current status",
-        });
-        return;
-      }
-
-      order.status = "canceled";
-      await order.save();
-
-      clearOrderTimeout(orderId);
-
-      const payloadOut = {
-        orderId: String(orderId),
-        status: "canceled",
-        message: "تم إلغاء الطلب",
-      };
-
-      io.to(String(orderId)).emit("orderStatusUpdated", payloadOut);
-      io.to("centers").emit("order:updated", normalizeDoc(order));
-
-      const uid = userId || getOrderUserId(order);
-
-      if (uid) {
-        io.to(`user:${String(uid)}`).emit("order:canceled", payloadOut);
-        io.to(`user:${String(uid)}`).emit("orderStatusUpdated", payloadOut);
-      }
-
-      console.log(`🛑 Order canceled: ${orderId}`);
-    } catch (error) {
-      console.error("❌ order:cancel:", error?.message || error);
-
-      socket.emit("order:cancel:failed", {
-        orderId,
-        reason: "Server error",
-      });
-    }
-  });
-
-  socket.on("order:accept", async (payload = {}) => {
-    const { orderId, technicianId } = payload;
-    if (!orderId || !technicianId) return;
-
-    try {
-      if (mongoose.connection?.readyState !== 1) {
-        socket.emit("order:accept:failed", {
-          orderId,
-          reason: "Database not connected",
-        });
-        return;
-      }
-
-      if (!mongoose.Types.ObjectId.isValid(String(orderId))) {
-        socket.emit("order:accept:failed", {
-          orderId,
-          reason: "Invalid order id",
-        });
-        return;
-      }
-
-      const updated = await Order.findOneAndUpdate(
+      const order = await Order.findOneAndUpdate(
         {
-          _id: orderId,
-          status: { $in: ["pending", "searching", "contacting"] },
+          _id: id,
+          status: { $in: ["accepted", "assigned", "pending"] },
         },
         {
           $set: {
-            status: "assigned",
-            acceptedAt: new Date(),
-            "technician.techId": String(technicianId),
+            status: "on_the_way",
+            onTheWayAt: new Date(),
           },
         },
         { new: true }
       );
 
-      if (!updated) {
+      if (order) {
+        emitOrderUpdated(order, {
+          message: "الفني في الطريق",
+        });
+
+        console.log(`🚗 Order ${id} on the way`);
+        return;
+      }
+
+      const accident = await Accident.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $in: ["accepted", "assigned", "pending"] },
+        },
+        {
+          $set: {
+            status: "on_the_way",
+            startedAt: new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (!accident) return;
+
+      emitAccidentUpdated(accident, {
+        message: "الفني في الطريق إلى موقع الحادث",
+      });
+
+      console.log(`🚨 Accident ${id} on the way`);
+    } catch (error) {
+      console.error("❌ order:on_the_way:", error?.message || error);
+    }
+  });
+
+  socket.on("order:accept", async ({ orderId, accidentId, technicianId } = {}) => {
+    const id = orderId || accidentId;
+    if (!isValidObjectId(id) || !isAnyId(technicianId)) return;
+
+    try {
+      const updated = await Order.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $in: ["pending", "searching", "contacting", "assigned"] },
+        },
+        {
+          $set: {
+            status: "assigned",
+            acceptedAt: new Date(),
+            ...(isValidObjectId(technicianId)
+              ? { "technician.techId": String(technicianId) }
+              : { "technician.techName": String(technicianId) }),
+          },
+        },
+        { new: true }
+      );
+
+      if (updated) {
+        clearOrderTimeout(id);
+
+        const order = normalizeDoc(updated);
+
+        socket.emit("order:accepted", order);
+        emitOrderUpdated(order, {
+          message: "تم العثور على فني",
+        });
+
+        console.log(`✅ Order assigned: ${id} by tech ${technicianId}`);
+        return;
+      }
+
+      const accident = await Accident.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $in: ["pending", "searching", "contacting", "assigned"] },
+        },
+        {
+          $set: {
+            status: "assigned",
+            assignedAt: new Date(),
+            ...(isValidObjectId(technicianId)
+              ? { assignedTechnician: String(technicianId) }
+              : { assignedTechnicianName: String(technicianId) }),
+          },
+        },
+        { new: true }
+      );
+
+      if (!accident) {
         socket.emit("order:accept:failed", {
-          orderId,
-          reason: "Order already taken / not pending",
+          orderId: id,
+          reason: "Order/accident already taken / not pending",
         });
         return;
       }
 
-      clearOrderTimeout(orderId);
+      const accidentOrderLike = accidentToOrderLike(accident);
 
-      const order = normalizeDoc(updated);
-      const userId = getOrderUserId(order);
-
-      socket.emit("order:accepted", order);
-      io.to("centers").emit("order:updated", order);
-
-      if (userId) {
-        io.to(`user:${String(userId)}`).emit("order:accepted", order);
-        io.to(`user:${String(userId)}`).emit("orderStatusUpdated", {
-          orderId: String(orderId),
-          status: "assigned",
-          message: "تم العثور على فني",
-          technicianId: String(technicianId),
-        });
-      }
-
-      io.to(String(orderId)).emit("orderStatusUpdated", {
-        orderId: String(orderId),
-        status: "assigned",
-        message: "تم العثور على فني",
-        technicianId: String(technicianId),
+      socket.emit("order:accepted", accidentOrderLike);
+      emitAccidentUpdated(accident, {
+        message: "تم تعيين فني لبلاغ الحادث",
       });
 
-      console.log(`✅ Order assigned: ${orderId} by tech ${technicianId}`);
+      console.log(`✅ Accident assigned: ${id} by tech ${technicianId}`);
     } catch (error) {
       console.error("❌ order:accept:", error?.message || error);
 
       socket.emit("order:accept:failed", {
-        orderId,
+        orderId: id,
         reason: "Server error",
       });
     }
   });
 
-  socket.on("order:reject", (payload = {}) => {
-    const { orderId, technicianId } = payload;
-    if (!orderId || !technicianId) return;
+  socket.on("order:arrived", async ({ orderId, accidentId, technicianId } = {}) => {
+    const id = orderId || accidentId;
+    if (!isValidObjectId(id)) return;
 
+    try {
+      const order = await Order.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $nin: ["completed", "cancelled", "canceled"] },
+        },
+        {
+          $set: {
+            status: "arrived",
+            arrivedAt: new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (order) {
+        emitOrderUpdated(order, { message: "الفني وصل" });
+        return;
+      }
+
+      const accident = await Accident.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $nin: ["completed", "cancelled", "canceled"] },
+        },
+        {
+          $set: {
+            status: "arrived",
+            arrivedAt: new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (accident) {
+        emitAccidentUpdated(accident, { message: "الفني وصل لموقع الحادث" });
+      }
+    } catch (error) {
+      console.error("❌ order:arrived:", error?.message || error);
+    }
+  });
+
+  socket.on("order:complete", async ({ orderId, accidentId } = {}) => {
+    const id = orderId || accidentId;
+    if (!isValidObjectId(id)) return;
+
+    try {
+      const order = await Order.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $nin: ["completed", "cancelled", "canceled"] },
+        },
+        {
+          $set: {
+            status: "completed",
+            completedAt: new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (order) {
+        clearOrderTimeout(id);
+        emitOrderUpdated(order, { message: "تم إكمال الطلب" });
+        return;
+      }
+
+      const accident = await Accident.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $nin: ["completed", "cancelled", "canceled"] },
+        },
+        {
+          $set: {
+            status: "completed",
+            completedAt: new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (accident) {
+        emitAccidentUpdated(accident, { message: "تم إنهاء بلاغ الحادث" });
+      }
+    } catch (error) {
+      console.error("❌ order:complete:", error?.message || error);
+    }
+  });
+
+  socket.on("order:cancel", async ({ orderId, accidentId, userId, reason } = {}) => {
+    const id = orderId || accidentId;
+    if (!isValidObjectId(id)) return;
+
+    try {
+      const order = await Order.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $nin: ["completed", "cancelled", "canceled"] },
+        },
+        {
+          $set: {
+            status: "canceled",
+            cancelledAt: new Date(),
+            cancelReason: reason || "Cancelled",
+          },
+        },
+        { new: true }
+      );
+
+      if (order) {
+        clearOrderTimeout(id);
+
+        const payloadOut = {
+          orderId: String(id),
+          status: "canceled",
+          message: "تم إلغاء الطلب",
+          at: Date.now(),
+        };
+
+        emitToOrder(id, "orderStatusUpdated", payloadOut);
+        emitToOrder(id, "order:canceled", payloadOut);
+        emitToOrder(id, "order:cancelled", payloadOut);
+
+        io.to("centers").emit("order:updated", normalizeDoc(order));
+
+        const uid = userId || getOrderUserId(order);
+
+        if (uid) {
+          io.to(`user:${String(uid)}`).emit("order:canceled", payloadOut);
+          io.to(`user:${String(uid)}`).emit("order:cancelled", payloadOut);
+          io.to(`user:${String(uid)}`).emit("orderStatusUpdated", payloadOut);
+        }
+
+        console.log(`🛑 Order canceled: ${id}`);
+        return;
+      }
+
+      const accident = await Accident.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $nin: ["completed", "cancelled", "canceled"] },
+        },
+        {
+          $set: {
+            status: "canceled",
+            cancelledAt: new Date(),
+            cancelReason: reason || "Cancelled",
+          },
+        },
+        { new: true }
+      );
+
+      if (accident) {
+        emitAccidentUpdated(accident, { message: "تم إلغاء بلاغ الحادث" });
+        console.log(`🛑 Accident canceled: ${id}`);
+      }
+    } catch (error) {
+      console.error("❌ order:cancel:", error?.message || error);
+    }
+  });
+
+  socket.on("order:reject", ({ orderId, technicianId } = {}) => {
+    if (!isAnyId(orderId) || !isAnyId(technicianId)) return;
     console.log(`❌ Order rejected: ${orderId} by tech ${technicianId}`);
   });
 
@@ -966,17 +1433,9 @@ io.on("connection", (socket) => {
 
 app.post("/api/orders/:id/start-timeout", async (req, res) => {
   try {
-    if (mongoose.connection?.readyState !== 1) {
-      return res.status(503).json({
-        success: false,
-        message: "Database not connected",
-        code: "DB_UNAVAILABLE",
-      });
-    }
-
     const orderId = String(req.params.id);
 
-    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+    if (!isValidObjectId(orderId)) {
       return res.status(400).json({
         success: false,
         message: "Invalid order id",
@@ -995,13 +1454,13 @@ app.post("/api/orders/:id/start-timeout", async (req, res) => {
     const userId = getOrderUserId(order);
     scheduleOrderTimeout(orderId, userId);
 
-    return res.json({
+    res.json({
       success: true,
       orderId,
       timeoutSec: ORDER_TIMEOUT_SEC,
     });
   } catch (error) {
-    return res.status(500).json({
+    res.status(500).json({
       success: false,
       message: error?.message || "Server error",
     });

@@ -3,6 +3,10 @@ export const statusLabels = {
   searching: "جاري البحث",
   contacting: "تواصل",
   timeout: "انتهى الوقت",
+
+  emergency: "بلاغ طوارئ",
+  critical: "حالة حرجة",
+
   assigned: "تم التعيين",
   accepted: "مقبول",
   on_the_way: "في الطريق",
@@ -13,7 +17,14 @@ export const statusLabels = {
   cancelled: "ملغي",
 };
 
-export const waitingStatuses = ["pending", "searching", "contacting", "timeout"];
+export const waitingStatuses = [
+  "pending",
+  "searching",
+  "contacting",
+  "timeout",
+  "emergency",
+  "critical",
+];
 
 export const locationListenEvents = [
   "order:location:update",
@@ -33,7 +44,23 @@ export function orderStatus(order) {
   return String(order?.status || "pending");
 }
 
+export function isEmergency(order) {
+  const type = String(order?.type || "").toLowerCase();
+  const service = String(order?.serviceType || order?.serviceName || "").toLowerCase();
+
+  return (
+    type === "emergency" ||
+    service === "accident" ||
+    service === "emergency" ||
+    Boolean(order?.emergencyContactPhone) ||
+    Boolean(order?.audioUrl) ||
+    Array.isArray(order?.imageUrls)
+  );
+}
+
 export function serviceName(order) {
+  if (isEmergency(order)) return "🚨 بلاغ حادث";
+
   return (
     order?.serviceType ||
     order?.serviceName ||
@@ -44,6 +71,16 @@ export function serviceName(order) {
 }
 
 export function customerName(order) {
+  if (isEmergency(order)) {
+    return (
+      order?.userName ||
+      order?.user?.name ||
+      order?.customerName ||
+      order?.emergencyContactName ||
+      "بلاغ طوارئ"
+    );
+  }
+
   return order?.userName || order?.user?.name || order?.customerName || "عميل";
 }
 
@@ -72,12 +109,36 @@ export function canAssign(order) {
   return !["completed", "canceled", "cancelled"].includes(orderStatus(order));
 }
 
+export function orderPriority(order) {
+  if (isEmergency(order)) return 3;
+
+  const status = orderStatus(order);
+  if (waitingStatuses.includes(status)) return 2;
+  if (["assigned", "accepted", "on_the_way", "arrived"].includes(status)) return 1;
+
+  return 0;
+}
+
+export function orderCreatedTime(order) {
+  const value = order?.createdAt || order?.updatedAt || order?.date;
+  const time = value ? new Date(value).getTime() : 0;
+  return Number.isFinite(time) ? time : 0;
+}
+
 export function upsertOrder(prev, incoming) {
   const id = orderId(incoming);
   if (!id) return prev;
 
   const exists = prev.some((o) => orderId(o) === id);
-  if (!exists) return [incoming, ...prev];
 
-  return prev.map((o) => (orderId(o) === id ? { ...o, ...incoming } : o));
+  const updated = exists
+    ? prev.map((o) => (orderId(o) === id ? { ...o, ...incoming } : o))
+    : [incoming, ...prev];
+
+  return updated.sort((a, b) => {
+    const priorityDiff = orderPriority(b) - orderPriority(a);
+    if (priorityDiff !== 0) return priorityDiff;
+
+    return orderCreatedTime(b) - orderCreatedTime(a);
+  });
 }

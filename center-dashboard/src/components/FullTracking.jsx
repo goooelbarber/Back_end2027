@@ -1,17 +1,30 @@
 import {
   ArrowRight,
   Car,
+  CheckCircle2,
   MapPinned,
   Navigation,
   Play,
   Radio,
   Route,
+  ShieldAlert,
   UserRoundCog,
+  XCircle,
 } from "lucide-react";
 
 import TrackingMap from "./TrackingMap";
 import TrackingInfo from "./TrackingInfo";
-import { orderId, shortId } from "../utils/orderHelpers";
+
+import {
+  canAssign,
+  isEmergency,
+  orderId,
+  orderStatus,
+  shortId,
+  statusLabels,
+} from "../utils/orderHelpers";
+
+const FINISHED_STATUSES = ["arrived", "completed", "canceled", "cancelled"];
 
 export default function FullTracking({
   toast,
@@ -34,12 +47,23 @@ export default function FullTracking({
   mapRef,
   fullMapRef,
 }) {
+  const id = orderId(selectedOrder);
+  const status = orderStatus(selectedOrder);
+  const emergency = isEmergency(selectedOrder);
+  const finished = FINISHED_STATUSES.includes(status);
+
   return (
-    <div className="uber-tracking-page" dir="rtl">
+    <div
+      className={`uber-tracking-page ${emergency ? "emergency-full-page" : ""}`}
+      dir="rtl"
+    >
       {toast && <div className={`toast ${toast.type}`}>{toast.message}</div>}
 
       <div className="uber-topbar">
-        <button className="uber-back-btn" onClick={() => setTrackingFullScreen(false)}>
+        <button
+          className="uber-back-btn"
+          onClick={() => setTrackingFullScreen(false)}
+        >
           <ArrowRight size={20} />
           <span>رجوع للطلبات</span>
         </button>
@@ -58,7 +82,7 @@ export default function FullTracking({
             selectedOrder={selectedOrder}
             mapCenter={mapCenter}
             customerLocation={customerLocation}
-            technicianLocation={technicianLocation}
+            technicianLocation={finished ? null : technicianLocation}
             mapRef={mapRef}
             fullMapRef={fullMapRef}
           />
@@ -66,27 +90,53 @@ export default function FullTracking({
 
         <aside className="uber-control-panel">
           <div className="uber-panel-head">
-            <div className="uber-panel-icon">
-              <Navigation size={26} />
+            <div className={emergency ? "uber-panel-icon danger" : "uber-panel-icon"}>
+              {emergency ? <ShieldAlert size={26} /> : <Navigation size={26} />}
             </div>
 
             <div>
-              <h1>Live Tracking</h1>
-              <p>الطلب #{shortId(orderId(selectedOrder))}</p>
+              <h1>{emergency ? "Emergency Tracking" : "Live Tracking"}</h1>
+              <p>
+                الطلب #{shortId(id)} • {statusLabels[status] || status}
+              </p>
             </div>
           </div>
+
+          {emergency && (
+            <div className="full-emergency-alert">
+              <ShieldAlert size={18} />
+              <div>
+                <b>بلاغ حادث بأولوية قصوى</b>
+                <span>راجع الموقع والملاحظات والمرفقات قبل تعيين الفني.</span>
+              </div>
+            </div>
+          )}
+
+          {finished && (
+            <div className="full-finished-alert">
+              {status === "completed" || status === "arrived" ? (
+                <CheckCircle2 size={18} />
+              ) : (
+                <XCircle size={18} />
+              )}
+              <div>
+                <b>تم إيقاف التتبع</b>
+                <span>{statusLabels[status] || status}</span>
+              </div>
+            </div>
+          )}
 
           <div className="uber-route-summary">
             <div>
               <Route size={20} />
               <span>المسافة</span>
-              <b>{technicianLocation ? `${currentDistanceKm} كم` : "-"}</b>
+              <b>{technicianLocation && !finished ? `${currentDistanceKm} كم` : "-"}</b>
             </div>
 
             <div>
               <Car size={20} />
               <span>الوصول</span>
-              <b>{technicianLocation ? `${currentEta} دقيقة` : "-"}</b>
+              <b>{technicianLocation && !finished ? `${currentEta} دقيقة` : "-"}</b>
             </div>
           </div>
 
@@ -100,26 +150,35 @@ export default function FullTracking({
               value={technicianId}
               onChange={(e) => setTechnicianId(e.target.value)}
               placeholder="مثال: tech1"
+              disabled={finished}
             />
           </label>
 
           <div className="uber-actions">
-            <button className="uber-primary" onClick={() => assignTechnician(selectedOrder)}>
+            <button
+              className={emergency ? "uber-primary danger" : "uber-primary"}
+              disabled={!canAssign(selectedOrder)}
+              onClick={() => assignTechnician(selectedOrder)}
+            >
               <UserRoundCog size={18} />
-              تعيين / تغيير فني
+              {emergency ? "استلام البلاغ / تعيين فني" : "تعيين / تغيير فني"}
             </button>
 
-            <button onClick={() => sendOrderOnTheWay(selectedOrder)}>
+            <button
+              disabled={finished}
+              onClick={() => sendOrderOnTheWay(selectedOrder)}
+            >
               <Navigation size={18} />
               بدء الطريق
             </button>
 
-            <button onClick={testTechnicianMove}>
+            <button disabled={finished} onClick={testTechnicianMove}>
               <MapPinned size={18} />
               تحريك الفني تجربة
             </button>
 
             <button
+              disabled={finished}
               className={autoMove ? "uber-warning" : ""}
               onClick={() => setAutoMove((v) => !v)}
             >
@@ -130,9 +189,9 @@ export default function FullTracking({
 
           <TrackingInfo
             selectedOrder={selectedOrder}
-            technicianLocation={technicianLocation}
-            currentDistanceKm={currentDistanceKm}
-            currentEta={currentEta}
+            technicianLocation={finished ? null : technicianLocation}
+            currentDistanceKm={finished ? "-" : currentDistanceKm}
+            currentEta={finished ? "-" : currentEta}
           />
         </aside>
       </section>

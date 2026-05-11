@@ -1,59 +1,94 @@
 import {
-  Activity,
-  Clock,
-  Radar,
-  Truck,
+  AlertTriangle,
+  CheckCircle2,
+  Clock3,
+  Headset,
+  MapPinned,
 } from "lucide-react";
 
 export default function StatsCards({ stats }) {
+  const total = stats?.total || 0;
+  const waiting = stats?.waiting || 0;
+  const assigned = stats?.assigned || 0;
+  const live = stats?.live || 0;
+  const emergency = stats?.emergency || 0;
+
   const cards = [
     {
-      label: "إجمالي الطلبات",
-      value: stats.total,
-      icon: Activity,
-      className: "stat-blue",
+      title: "إجمالي الطلبات",
+      value: total,
+      hint: "كل الطلبات داخل المركز",
+      icon: Headset,
+      className: "summary-total",
     },
     {
-      label: "بانتظار فني",
-      value: stats.waiting,
-      icon: Clock,
-      className: "stat-yellow",
+      title: "تحتاج تعيين فني",
+      value: waiting,
+      hint: waiting > 0 ? "يوجد طلبات تنتظر إجراء" : "لا توجد طلبات منتظرة",
+      icon: Clock3,
+      className: waiting > 0 ? "summary-warning" : "summary-normal",
     },
     {
-      label: "طلبات نشطة",
-      value: stats.assigned,
-      icon: Truck,
-      className: "stat-green",
+      title: "قيد التنفيذ",
+      value: assigned,
+      hint: "طلبات تم إسنادها لفني",
+      icon: CheckCircle2,
+      className: "summary-active",
     },
     {
-      label: "تتبع مباشر",
-      value: stats.live,
-      icon: Radar,
-      className: "stat-cyan",
+      title: "تتبع مباشر",
+      value: live,
+      hint: "فنيين يتم تتبعهم الآن",
+      icon: MapPinned,
+      className: "summary-live",
+    },
+    {
+      title: "بلاغات عاجلة",
+      value: emergency,
+      hint: emergency > 0 ? "تحتاج أولوية فورية" : "لا توجد بلاغات عاجلة",
+      icon: AlertTriangle,
+      className: emergency > 0 ? "summary-danger" : "summary-normal",
     },
   ];
 
   return (
-    <section className="stats premium-stats">
-      {cards.map((card, index) => {
-        const Icon = card.icon;
+    <section className="center-summary">
+      <div className="center-summary-head">
+        <div>
+          <span>ملخص حالة المركز</span>
+          <h2>نظرة سريعة على التشغيل</h2>
+          <p>
+            أرقام مباشرة تساعد موظف المركز على تحديد الطلبات التي تحتاج متابعة
+            أو تدخل سريع.
+          </p>
+        </div>
+      </div>
 
-        return (
-          <div key={index} className={`stat-card ${card.className}`}>
-            <div className="stat-top">
-              <div className="stat-icon">
-                <Icon size={22} strokeWidth={2.5} />
+      <div className="center-summary-grid">
+        {cards.map((card) => {
+          const Icon = card.icon;
+
+          return (
+            <article
+              key={card.title}
+              className={`center-summary-card ${card.className}`}
+            >
+              <div className="summary-card-top">
+                <div className="summary-card-icon">
+                  <Icon size={23} strokeWidth={2.6} />
+                </div>
+
+                <div>
+                  <h3>{card.title}</h3>
+                  <p>{card.hint}</p>
+                </div>
               </div>
 
-              <span className="stat-label">{card.label}</span>
-            </div>
-
-            <div className="stat-value">{card.value}</div>
-
-            <div className="stat-glow" />
-          </div>
-        );
-      })}
+              <strong>{card.value}</strong>
+            </article>
+          );
+        })}
+      </div>
     </section>
   );
 }

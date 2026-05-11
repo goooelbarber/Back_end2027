@@ -1,18 +1,16 @@
 import {
-  Activity,
   Bell,
   Car,
   ChevronLeft,
+  Code2,
   Gauge,
   Headset,
   MapPinned,
-  RadioTower,
   Settings,
   ShieldCheck,
   Users,
   Wifi,
   WifiOff,
-  Wrench,
 } from "lucide-react";
 
 export default function Sidebar({
@@ -20,30 +18,25 @@ export default function Sidebar({
   selectedOrder,
   setTrackingFullScreen,
   showToast,
+  onOpenDeveloperTools,
 }) {
   const navItems = [
     {
       label: "لوحة التحكم",
       icon: Gauge,
       active: true,
-      onClick: null,
     },
     {
       label: "الطلبات",
       icon: Headset,
-      active: false,
-      onClick: null,
     },
     {
       label: "الفنيين",
       icon: Users,
-      active: false,
-      onClick: null,
     },
     {
       label: "التتبع المباشر",
       icon: MapPinned,
-      active: false,
       onClick: () => {
         if (selectedOrder) setTrackingFullScreen(true);
         else showToast("اختار طلب الأول", "danger");
@@ -52,14 +45,10 @@ export default function Sidebar({
     {
       label: "الإشعارات",
       icon: Bell,
-      active: false,
-      onClick: null,
     },
     {
       label: "الإعدادات",
       icon: Settings,
-      active: false,
-      onClick: null,
     },
   ];
 
@@ -72,29 +61,24 @@ export default function Sidebar({
 
         <div>
           <h2>Doctor Car</h2>
-          <p>Operations Center</p>
+          <p>مركز إدارة الطلبات</p>
         </div>
       </div>
 
-      <div className={connected ? "side-status status-online" : "side-status status-offline"}>
+      <div
+        className={
+          connected
+            ? "side-status status-online"
+            : "side-status status-offline"
+        }
+      >
         <div className="status-icon">
           {connected ? <Wifi size={22} /> : <WifiOff size={22} />}
         </div>
 
         <div>
-          <b>{connected ? "Online" : "Offline"}</b>
-          <p>{connected ? "Socket connected" : "Trying to reconnect"}</p>
-        </div>
-      </div>
-
-      <div className="side-mini-card">
-        <div className="mini-icon">
-          <RadioTower size={22} />
-        </div>
-
-        <div>
-          <b>Live Dispatch</b>
-          <p>مراقبة الطلبات والتتبع</p>
+          <b>{connected ? "متصل" : "غير متصل"}</b>
+          <p>{connected ? "النظام يعمل الآن" : "جاري إعادة الاتصال"}</p>
         </div>
       </div>
 
@@ -127,22 +111,25 @@ export default function Sidebar({
         </div>
 
         <div>
-          <b>Secure Center</b>
-          <p>Admin dashboard</p>
+          <b>مركز آمن</b>
+          <p>لوحة تشغيل داخلية</p>
         </div>
       </div>
 
-      <div className="side-tools">
-        <div>
-          <Activity size={18} />
-          <span>Live</span>
-        </div>
+      <button
+        type="button"
+        className="developer-tools-btn"
+        onClick={onOpenDeveloperTools}
+      >
+        <span className="nav-icon">
+          <Code2 size={21} strokeWidth={2.5} />
+        </span>
 
-        <div>
-          <Wrench size={18} />
-          <span>Roadside</span>
-        </div>
-      </div>
+        <span>
+          <b>أدوات المطور</b>
+          <small>اختبارات وتجارب فقط</small>
+        </span>
+      </button>
     </aside>
   );
 }
