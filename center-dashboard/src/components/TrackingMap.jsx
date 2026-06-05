@@ -32,27 +32,15 @@ const darkMapStyle = [
   { elementType: "geometry", stylers: [{ color: "#0b1220" }] },
   { elementType: "labels.text.fill", stylers: [{ color: "#cbd5e1" }] },
   { elementType: "labels.text.stroke", stylers: [{ color: "#020617" }] },
-  {
-    featureType: "road",
-    elementType: "geometry",
-    stylers: [{ color: "#1e293b" }],
-  },
-  {
-    featureType: "road",
-    elementType: "geometry.stroke",
-    stylers: [{ color: "#334155" }],
-  },
-  {
-    featureType: "road.highway",
-    elementType: "geometry",
-    stylers: [{ color: "#2563eb" }],
-  },
+  { featureType: "road", elementType: "geometry", stylers: [{ color: "#1e293b" }] },
+  { featureType: "road", elementType: "geometry.stroke", stylers: [{ color: "#334155" }] },
+  { featureType: "road.highway", elementType: "geometry", stylers: [{ color: "#2563eb" }] },
   { featureType: "water", elementType: "geometry", stylers: [{ color: "#0f172a" }] },
   { featureType: "poi", stylers: [{ visibility: "off" }] },
   { featureType: "transit", stylers: [{ visibility: "off" }] },
 ];
 
-const FINISHED_STATUSES = [
+const finishedStatuses = [
   "arrived",
   "completed",
   "canceled",
@@ -74,25 +62,20 @@ function safePosition(position) {
   return { lat, lng };
 }
 
-function metersBetween(firstPosition, secondPosition) {
-  const first = safePosition(firstPosition);
-  const second = safePosition(secondPosition);
+function metersBetween(a, b) {
+  const p1 = safePosition(a);
+  const p2 = safePosition(b);
 
-  if (!first || !second || !window.google) return Infinity;
+  if (!p1 || !p2 || !window.google) return Infinity;
 
-  if (window.google.maps.geometry?.spherical) {
-    return window.google.maps.geometry.spherical.computeDistanceBetween(
-      new window.google.maps.LatLng(first.lat, first.lng),
-      new window.google.maps.LatLng(second.lat, second.lng)
-    );
-  }
-
-  return (
-    Math.sqrt(
-      Math.pow(first.lat - second.lat, 2) +
-        Math.pow(first.lng - second.lng, 2)
-    ) * 111000
-  );
+  return window.google.maps.geometry?.spherical
+    ? window.google.maps.geometry.spherical.computeDistanceBetween(
+        new window.google.maps.LatLng(p1.lat, p1.lng),
+        new window.google.maps.LatLng(p2.lat, p2.lng)
+      )
+    : Math.sqrt(
+        Math.pow(p1.lat - p2.lat, 2) + Math.pow(p1.lng - p2.lng, 2)
+      ) * 111000;
 }
 
 function MarkerBubble({ position, type, title, subtitle, emergency }) {
@@ -104,11 +87,7 @@ function MarkerBubble({ position, type, title, subtitle, emergency }) {
       <div className={`map-marker-bubble ${type} ${emergency ? "emergency" : ""}`}>
         <div className="map-marker-icon">
           {type === "customer" ? (
-            emergency ? (
-              <ShieldAlert size={18} />
-            ) : (
-              <UserRound size={18} />
-            )
+            emergency ? <ShieldAlert size={18} /> : <UserRound size={18} />
           ) : (
             <Navigation size={18} />
           )}
@@ -121,41 +100,6 @@ function MarkerBubble({ position, type, title, subtitle, emergency }) {
       </div>
     </OverlayView>
   );
-}
-
-function getTrackingTitle({ trackingFinished, status, emergency }) {
-  if (trackingFinished) {
-    return statusLabels[status] || "تم إنهاء التتبع";
-  }
-
-  if (emergency) {
-    return "مسار بلاغ طارئ";
-  }
-
-  return "مسار الفني إلى العميل";
-}
-
-function getTrackingDescription({
-  trackingFinished,
-  routeInfo,
-  routeStatus,
-  technician,
-}) {
-  if (trackingFinished) {
-    return "تم إيقاف التتبع المباشر لهذا الطلب.";
-  }
-
-  if (routeInfo) {
-    return `${routeInfo.distance} • ${routeInfo.duration}`;
-  }
-
-  if (technician) {
-    return routeStatus && routeStatus !== "OK"
-      ? "تعذر حساب المسار الحالي"
-      : "جاري حساب المسار...";
-  }
-
-  return "بانتظار وصول موقع الفني.";
 }
 
 export default function TrackingMap({
@@ -171,18 +115,18 @@ export default function TrackingMap({
   const [directions, setDirections] = useState(null);
   const [routeInfo, setRouteInfo] = useState(null);
   const [routeStatus, setRouteStatus] = useState("");
+  const [initialCenter, setInitialCenter] = useState(null);
 
   const lastRoutePointRef = useRef(null);
   const directionsTimerRef = useRef(null);
 
   const status = selectedOrder ? orderStatus(selectedOrder) : "";
   const emergency = selectedOrder ? isEmergency(selectedOrder) : false;
-  const trackingFinished = FINISHED_STATUSES.includes(status);
+  const trackingFinished = finishedStatuses.includes(status);
 
   const customer = safePosition(customerLocation);
   const technician = trackingFinished ? null : safePosition(technicianLocation);
-  const fallbackCenter =
-    safePosition(mapCenter) || customer || { lat: 30.0444, lng: 31.2357 };
+  const fallbackCenter = safePosition(mapCenter) || customer || { lat: 30.0444, lng: 31.2357 };
 
   const canShowLiveRoute =
     isLoaded &&
@@ -196,6 +140,7 @@ export default function TrackingMap({
   }, [selectedOrder]);
 
   useEffect(() => {
+    setInitialCenter(fallbackCenter);
     lastRoutePointRef.current = null;
     setDirections(null);
     setRouteInfo(null);
@@ -210,9 +155,9 @@ export default function TrackingMap({
       return;
     }
 
-    const movedDistance = metersBetween(lastRoutePointRef.current, technician);
+    const moved = metersBetween(lastRoutePointRef.current, technician);
 
-    if (lastRoutePointRef.current && movedDistance < 80) {
+    if (lastRoutePointRef.current && moved < 80) {
       return;
     }
 
@@ -263,15 +208,14 @@ export default function TrackingMap({
     technician?.lng,
     customer?.lat,
     customer?.lng,
-    trackingFinished,
   ]);
 
   if (!selectedOrder) {
     return (
       <div className="empty-box premium-map-empty">
         <MapPinned size={36} />
-        <h3>لا يوجد طلب محدد</h3>
-        <p>اختر طلبًا من القائمة لعرض موقع العميل والفني.</p>
+        <h3>اختر طلب</h3>
+        <p>اختار طلب من القائمة عشان يظهر التتبع المباشر.</p>
       </div>
     );
   }
@@ -281,31 +225,28 @@ export default function TrackingMap({
       <div className="empty-box premium-map-empty">
         <Route size={36} />
         <h3>جاري تحميل الخريطة</h3>
-        <p>يتم تجهيز خدمة الخرائط والتتبع المباشر.</p>
+        <p>بنجهز Google Maps والتتبع اللحظي.</p>
       </div>
     );
   }
 
   return (
     <div className="uber-map-shell">
-      <GoogleMap
-        key={selectedKey}
-        mapContainerStyle={
-          big ? { width: "100%", height: "100%" } : mapContainerStyle
-        }
-        center={customer || fallbackCenter}
-        zoom={15}
-        onLoad={(map) => {
-          if (big) fullMapRef.current = map;
-          else mapRef.current = map;
+<GoogleMap
+  key={selectedKey}
+  mapContainerStyle={big ? { width: "100%", height: "100%" } : mapContainerStyle}
+  center={customer || fallbackCenter}
+  zoom={15}
+onLoad={(map) => {
+  if (big) fullMapRef.current = map;
+  else mapRef.current = map;
 
-          const center = customer || fallbackCenter;
-
-          if (center) {
-            map.setCenter(center);
-            map.setZoom(15);
-          }
-        }}
+  const center = customer || fallbackCenter;
+  if (center) {
+    map.setCenter(center);
+    map.setZoom(15);
+  }
+}}
         options={{
           styles: darkMapStyle,
           streetViewControl: false,
@@ -321,13 +262,12 @@ export default function TrackingMap({
         {customer && (
           <>
             <Marker position={customer} opacity={0} />
-
             <MarkerBubble
               position={customer}
               type="customer"
               emergency={emergency}
-              title={emergency ? "موقع البلاغ" : "موقع العميل"}
-              subtitle={emergency ? "بلاغ طارئ" : "نقطة الخدمة"}
+              title={emergency ? "موقع الحادث" : "العميل"}
+              subtitle={emergency ? "بلاغ طوارئ" : "موقع الطلب"}
             />
           </>
         )}
@@ -335,7 +275,6 @@ export default function TrackingMap({
         {technician && (
           <>
             <Marker position={technician} opacity={0} />
-
             <MarkerBubble
               position={technician}
               type="technician"
@@ -378,20 +317,23 @@ export default function TrackingMap({
 
         <div>
           <b>
-            {getTrackingTitle({
-              trackingFinished,
-              status,
-              emergency,
-            })}
+            {trackingFinished
+              ? statusLabels[status] || "تم إنهاء التتبع"
+              : emergency
+              ? "Emergency Route"
+              : "Live Route"}
           </b>
 
           <span>
-            {getTrackingDescription({
-              trackingFinished,
-              routeInfo,
-              routeStatus,
-              technician,
-            })}
+            {trackingFinished
+              ? "تم إيقاف التتبع المباشر لهذا الطلب"
+              : routeInfo
+              ? `${routeInfo.distance} • ${routeInfo.duration}`
+              : technician
+              ? routeStatus && routeStatus !== "OK"
+                ? `تعذر حساب الطريق: ${routeStatus}`
+                : "جاري حساب الطريق..."
+              : "بانتظار موقع الفني"}
           </span>
         </div>
       </div>
@@ -410,7 +352,6 @@ export default function TrackingMap({
           ) : (
             <XCircle size={16} />
           )}
-
           <span>{statusLabels[status] || status}</span>
         </div>
       )}
